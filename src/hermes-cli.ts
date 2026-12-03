@@ -5,7 +5,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { EXIT_GRACE_MS, isWindows, killProcessTree, run, runGit } from "./exec.js";
+import { EXIT_GRACE_MS, KILL_FALLBACK_MS, isWindows, killProcessTree, run, runGit } from "./exec.js";
 import {
   BLOCKED_DIRECTORY_SEGMENTS,
   BLOCKED_PATH_PATTERNS,
@@ -136,6 +136,10 @@ export interface DispatchResult {
   sessionRotated: boolean;
   /** True when the fallback model answered turn 1 and the child was killed before it could finish. */
   abortedFallback: boolean;
+  /** True when the CLI client exited without a final stream result while the gateway/subagents may still be running. */
+  detached?: boolean;
+  /** Count of child subagents still running (or unresolved delegate_task calls) when the CLI detached. */
+  activeSubagents?: number;
   /** True when hermes_worktree_action cancelled the run while it was executing. */
   cancelled: boolean;
   message: string;
@@ -508,6 +512,8 @@ interface StreamState {
   durationMs: number | null;
   isError: boolean;
   error: string | null;
+  /** True once a terminal `result` stream frame arrived from the CLI. */
+  resultSeen: boolean;
   /** `delegate_task` calls with no result yet: subagents can only be live inside that window. */
   delegations: Set<string>;
 }
@@ -552,6 +558,7 @@ const ingestStreamLine = (line: string, state: StreamState): void => {
   if (typeof sessionId === "string" && sessionId) state.sessionId = sessionId;
 
   if (type === "result") {
+    state.resultSeen = true;
     const text = event.result ?? event.text ?? event.response;
     if (typeof text === "string" && text) state.text = text;
     const usage = event.usage ?? event.tokens;
@@ -594,9 +601,9 @@ export const buildChatArgs = (options: ChatArgsOptions): string[] => {
   const usage = options.usageFile ? ["--usage-file", options.usageFile] : [];
   const stream = ["--query-file", options.promptFile, "--format", "stream-json"];
   // The gateway only admits its own SURFACES labels (cli, tui, gui, acp, tool, oneshot): an invented
-  // label is refused. `oneshot` would hide the session from Desktop pickers, so the explicit `cli`
-  // label is what keeps a dispatch visible and resumable.
-  const surface = ["--yolo", "--source", "cli"];
+  // label is refused. `oneshot` would hide the session from Desktop pickers; `gui` maps to the
+  // `desktop` platform so dispatches sit under the same Web UI / Desktop umbrella.
+  const surface = ["--yolo", "--source", "gui"];
 
   if (options.resumeSessionId) {
     // A resumed session already owns its model, provider, skills and cwd. Repeating them asks the
@@ -816,6 +823,7 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
       durationMs: null,
       isError: false,
       error: null,
+      resultSeen: false,
       delegations: new Set<string>(),
     };
 
@@ -847,16 +855,16 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
     // long active runs never get killed mid-flight, while silent subagent waits still get the full
     // timeoutSeconds window before a genuinely wedged process is reaped.
     let timer: NodeJS.Timeout | null = null;
+    let killFallback: NodeJS.Timeout | null = null;
     const resetTimer = (): void => {
       if (settled) return;
       if (timer !== null) clearTimeout(timer);
       timer = setTimeout(() => {
         timedOut = true;
-        if (child.pid && isWindows) {
-          spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
-        } else {
-          child.kill("SIGKILL");
-        }
+        killProcessTree(child.pid);
+        // A kill that cannot reach the child leaves both 'exit' and 'close' pending forever: the
+        // timeout verdict is this run's answer, so it cannot wait on a process it has given up on.
+        killFallback = setTimeout(() => settle(null), KILL_FALLBACK_MS);
       }, timeoutSeconds * 1000);
     };
     resetTimer();
@@ -944,9 +952,14 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
       settled = true;
       if (timer !== null) clearTimeout(timer);
       timer = null;
+      if (killFallback !== null) clearTimeout(killFallback);
+      killFallback = null;
       subagents.stop();
       if (graceTimer !== null) clearTimeout(graceTimer);
       graceTimer = null;
+      // Same as run(): a grandchild holding the inherited pipes must not keep this process alive.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
       if (buffer.trim()) {
         const previous = state.sessionId;
         ingestStreamLine(buffer, state);
@@ -1018,6 +1031,8 @@ interface SessionAfterRun {
   compactionSummary: string | null;
   /** The last assistant message, used as the handoff when no compaction summary exists. */
   lastAssistantSummary: string | null;
+  /** Count of child subagents still running (ended_at IS NULL) under this session. */
+  activeSubagents?: number;
 }
 
 const sessionText = (value: unknown): string | null =>
@@ -1026,6 +1041,7 @@ const sessionText = (value: unknown): string | null =>
 const normaliseSessionInfo = (sessionId: string, info: unknown): SessionAfterRun => {
   const record = (info && typeof info === "object" ? info : {}) as Record<string, unknown>;
   const compactions = record.compactionCount;
+  const activeSubagents = record.activeSubagents;
   return {
     reasoning: sessionText(record.reasoning),
     model: sessionText(record.model),
@@ -1039,6 +1055,10 @@ const normaliseSessionInfo = (sessionId: string, info: unknown): SessionAfterRun
         : 0,
     compactionSummary: sessionText(record.compactionSummary),
     lastAssistantSummary: sessionText(record.lastAssistantSummary),
+    activeSubagents:
+      typeof activeSubagents === "number" && Number.isFinite(activeSubagents) && activeSubagents > 0
+        ? Math.floor(activeSubagents)
+        : 0,
   };
 };
 
@@ -1058,6 +1078,7 @@ export const readSessionAfterRun = async (sessionId: string, repoRoot: string): 
     compactionCount: 0,
     compactionSummary: null,
     lastAssistantSummary: null,
+    activeSubagents: 0,
   };
   // Never ask the bridge for a store that does not exist: its own fallback would open the gateway,
   // and a read-write sqlite handle would leave an empty `state.db` behind that every reader after
@@ -1884,6 +1905,8 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
 
       // The last turn's verdict: a verification retry only helps when the turn itself ran.
       let turnFailed = false;
+      /** A process that never started has no exit code, so its failure is named separately. */
+      let spawnFailure: string | null = null;
       /** One verdict at every point a cancel is noticed: the canceller owns the revert, not this loop. */
       const cancelled = (): DispatchResult => {
         result.cancelled = true;
@@ -1962,15 +1985,38 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         result.toolEvents = execution.state.toolEvents;
         result.tokens = execution.state.tokens;
         result.durationMs = execution.state.durationMs;
-        result.error = execution.state.error;
+        result.error = execution.state.error ?? execution.spawnError;
+        spawnFailure = execution.spawnError;
 
         // Captured for every turn: a rollback after a failed verification must undo that turn too.
         afterTreeSha = (await captureWorkingTreeSnapshot(repoRoot)).treeSha;
         result.afterTreeSha = afterTreeSha;
 
+        // Detect early CLI client detach: `hermes.exe` exited without emitting a terminal `result`
+        // frame while the Gateway session or delegated subagents may still be running. Skip
+        // verifyCommand so we never run builds/tests mid-write or mask the detach behind a verify error.
+        if (!execution.timedOut && !execution.abortedFallback && !execution.spawnError && !execution.state.resultSeen) {
+          const usageNow = readUsageReport(usageFile);
+          const probeNow = sessionId ? await sessionProbe(sessionId, repoRoot).catch(() => null) : null;
+          const liveSubagents = Math.max(probeNow?.activeSubagents ?? 0, execution.state.delegations.size);
+          if (liveSubagents > 0 || (usageNow === null && execution.state.toolEvents.length > 0 && !execution.state.isError)) {
+            result.detached = true;
+            result.activeSubagents = liveSubagents;
+            turnFailed = true;
+            const label = sessionId ?? "unknown";
+            const notice =
+              liveSubagents > 0
+                ? `CLI client detached early without a final result while ${liveSubagents} subagent(s) are still active in Gateway session ${label}. Do NOT re-dispatch until the session finishes in Hermes.`
+                : `CLI client detached early without a final result or usage ledger (Gateway session ${label} may still be running). Do NOT re-dispatch until you confirm the session is idle.`;
+            result.warning = result.warning ?? notice;
+            result.message = notice;
+            break;
+          }
+        }
+
         // A turn that was killed has nothing to verify, and a 15-minute build after a 30-minute
         // timeout is not the caller's time to spend.
-        if (!options.verifyCommand || result.timedOut) break;
+        if (!options.verifyCommand || result.timedOut || result.abortedFallback) break;
         if (isRunCancelled(runId)) return cancelled();
         // The verification holds the checkout for minutes and is spawned here, so it is published
         // like a turn: otherwise a cancel has no handle on the one process that is still writing.
@@ -2015,6 +2061,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       result.sessionId = sessionId;
       if (!result.message) {
         if (result.timedOut) result.message = `Hermes produced no output for ${timeoutSeconds}s and was killed.`;
+        else if (spawnFailure) result.message = `Hermes could not be started: ${spawnFailure}.`;
         else if (failed) result.message = `Hermes exited ${result.exitCode ?? "unknown"}${result.error ? `: ${result.error}` : ""}.`;
       }
 

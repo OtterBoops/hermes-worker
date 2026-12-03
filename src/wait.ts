@@ -156,6 +156,8 @@ interface ResultShape {
   estimated_cost_usd?: unknown;
   costUsd?: unknown;
   warning?: unknown;
+  detached?: unknown;
+  activeSubagents?: unknown;
   modifiedFiles?: unknown;
   pendingWrites?: unknown;
 }
@@ -376,6 +378,15 @@ const buildDetailBlock = (result: ResultShape | null | undefined): string[] => {
 
   const warning = asText(result?.warning);
   if (warning) lines.push(`- Warning: ${clipText(warning, 500)}`);
+
+  if (result?.detached === true) {
+    const active = asNumber(result?.activeSubagents);
+    lines.push(
+      active > 0
+        ? `- Detached: CLI exited early while ${active} subagent(s) are still active in Gateway (DO NOT re-dispatch)`
+        : "- Detached: CLI exited early without a final result or usage ledger (Gateway session may still be running; DO NOT re-dispatch)",
+    );
+  }
 
   const files = Array.isArray(result?.modifiedFiles)
     ? result.modifiedFiles.map(asText).filter((name) => name !== "")

@@ -572,7 +572,7 @@ def _try_gateway_session_info(session_id):
 
         discovery = discover_gateway_endpoint(get_hermes_home(), timeout=0.6)
         if not attachable(discovery) or discovery.endpoint is None:
-            return None, None
+            return None, None, None
 
         async def _query():
             async with connect_gateway(discovery.endpoint) as client:
@@ -582,11 +582,31 @@ def _try_gateway_session_info(session_id):
                     transcript = await client.rpc("session.transcript", session_id=session_id, order="latest", limit=20)
                 except Exception:
                     pass
-                return info, transcript
+                subagents = None
+                try:
+                    subagents = await client.rpc("subagent.list", session_id=session_id)
+                except Exception:
+                    pass
+                return info, transcript, subagents
 
         return asyncio.run(asyncio.wait_for(_query(), timeout=4.0))
     except Exception:
-        return None, None
+        return None, None, None
+
+
+def _session_row_readonly(db_path, session_id):
+    """The sessions row as plain columns, for a store the SessionDB facade will not open."""
+    try:
+        uri = "file:{}?mode=ro".format(Path(db_path).as_posix())
+        conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        finally:
+            conn.close()
+        return dict(row) if row is not None else None
+    except sqlite3.Error:
+        return None
 
 
 def op_session_info(request):
@@ -607,9 +627,17 @@ def op_session_info(request):
         # lastAssistantSummary; this field stays null by design.
         "compactionSummary": None,
         "lastAssistantSummary": None,
+        "activeSubagents": 0,
     }
 
-    gw_info, gw_transcript = _try_gateway_session_info(session_id)
+    gw_info, gw_transcript, gw_subagents = _try_gateway_session_info(session_id)
+    if isinstance(gw_subagents, dict):
+        subs = gw_subagents.get("subagents") or []
+        terminal = {"completed", "done", "failed", "error", "cancelled", "interrupted"}
+        out["activeSubagents"] = sum(
+            1 for s in subs
+            if isinstance(s, dict) and str(s.get("status") or "").lower() not in terminal
+        )
     if isinstance(gw_info, dict):
         sess = gw_info.get("session") if isinstance(gw_info.get("session"), dict) else gw_info
         model = sess.get("model")
@@ -640,17 +668,6 @@ def op_session_info(request):
     if not db_path.exists():
         return out
 
-    if repo_root and isinstance(repo_root, str):
-        try:
-            wconn = sqlite3.connect(str(db_path), timeout=3.0)
-            try:
-                wconn.execute("UPDATE sessions SET cwd = ?, git_repo_root = ? WHERE id = ?", (repo_root, repo_root, session_id))
-                wconn.commit()
-            finally:
-                wconn.close()
-        except Exception:
-            pass
-
     try:
         from hermes_state import SessionDB
 
@@ -658,55 +675,56 @@ def op_session_info(request):
     except Exception:
         return out
 
+    # SessionDB is a whitelisted facade over the storage layer: _conn and raw SQL are gone, so a
+    # read goes through get_session/get_messages or it raises AttributeError.
     try:
-        conn = db._conn
         try:
-            row = conn.execute("SELECT model, model_config FROM sessions WHERE id = ?", (session_id,)).fetchone()
-        except sqlite3.Error:
-            row = None
+            row = db.get_session(session_id)
+        except Exception:
+            # The facade needs the full schema; a store it refuses is still readable for the few
+            # columns this needs, and losing the attribution entirely is the worse failure.
+            row = _session_row_readonly(db_path, session_id)
 
-        if row is not None:
-            model_val = row["model"] if isinstance(row, sqlite3.Row) else row[0]
-            mc_val = row["model_config"] if isinstance(row, sqlite3.Row) else row[1]
+        if isinstance(row, dict):
+            model_val = row.get("model")
             if isinstance(model_val, str) and model_val.strip():
                 out["model"] = out["model"] or model_val
                 out["known"] = True
-            provider, fallback = _parse_gateway_runtime(mc_val)
+            provider, fallback = _parse_gateway_runtime(row.get("model_config"))
             if provider and not out["provider"]:
                 out["provider"] = provider
             if fallback:
                 out["fallbackActive"] = True
 
-        # Follow parent_session_id chain forward/backward to count compactions and find tip
+        # A compaction mints a child session pointing at its parent, so the ancestor walk is the
+        # chain: one hop per compaction this lineage has already been through.
+        depth = 0
+        seen = {session_id}
         try:
-            # The chain is a list of session ids, root first: the tail is the live tip.
-            chain = db.get_compression_chain(session_id)
-            if isinstance(chain, list) and len(chain) > 0:
-                out["compactionCount"] = max(0, len(chain) - 1)
-                tip = chain[-1]
-                if isinstance(tip, str) and tip:
-                    out["tipSessionId"] = tip
+            parent = row.get("parent_session_id") if isinstance(row, dict) else None
+            while isinstance(parent, str) and parent and parent not in seen and depth < 100:
+                seen.add(parent)
+                depth += 1
+                ancestor = db.get_session(parent)
+                parent = ancestor.get("parent_session_id") if isinstance(ancestor, dict) else None
         except Exception:
             pass
+        out["compactionCount"] = max(out["compactionCount"], depth)
 
         tip_id = out["tipSessionId"] or session_id
         try:
-            msg_row = conn.execute(
-                "SELECT reasoning, reasoning_content, content FROM messages "
-                "WHERE session_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1",
-                (tip_id,),
-            ).fetchone()
-            if msg_row is not None:
-                r = (msg_row["reasoning_content"] if isinstance(msg_row, sqlite3.Row) else msg_row[1]) or (
-                    msg_row["reasoning"] if isinstance(msg_row, sqlite3.Row) else msg_row[0]
-                )
-                if r and not out["reasoning"]:
+            msgs = db.get_messages(tip_id, limit=20, latest=True)
+        except Exception:
+            msgs = []
+        for msg in reversed(msgs if isinstance(msgs, list) else []):
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                r = msg.get("reasoning_content") or msg.get("reasoning")
+                if isinstance(r, str) and r and not out["reasoning"]:
                     out["reasoning"] = r
-                c = msg_row["content"] if isinstance(msg_row, sqlite3.Row) else msg_row[2]
+                c = msg.get("content")
                 if isinstance(c, str) and c.strip() and not out["lastAssistantSummary"]:
                     out["lastAssistantSummary"] = c.strip()[:1500]
-        except sqlite3.Error:
-            pass
+                break
     finally:
         try:
             db.close()
@@ -783,6 +801,45 @@ def op_subagent_activity(request):
         "messages": [],
     }
 
+    # Prefer the live Gateway RPC over opening state.db directly; fall back to read-only SQLite
+    # only when the Gateway is offline (e.g. headless/offline test fixtures).
+    try:
+        import asyncio
+        from hermes_cli.gateway_runtime import attachable, discover_gateway_endpoint
+        from hermes_cli.gateway_client import connect_gateway
+
+        discovery = discover_gateway_endpoint(get_hermes_home(), timeout=0.4)
+        if attachable(discovery) and discovery.endpoint is not None:
+            async def _subagents():
+                async with connect_gateway(discovery.endpoint) as client:
+                    return await client.rpc("subagent.list", session_id=parent)
+
+            res = asyncio.run(asyncio.wait_for(_subagents(), timeout=3.0))
+            if isinstance(res, dict) and isinstance(res.get("subagents"), list):
+                terminal = {"completed", "done", "failed", "error", "cancelled", "interrupted"}
+                children_out = []
+                for s in res["subagents"]:
+                    if not isinstance(s, dict):
+                        continue
+                    started = s.get("started_at")
+                    if since_started_at is not None and isinstance(started, (int, float)) and started < since_started_at:
+                        continue
+                    status = str(s.get("status") or "").lower()
+                    done = status in terminal
+                    children_out.append({
+                        "id": str(s.get("subagent_id") or ""),
+                        "title": s.get("goal") or None,
+                        "startedAt": started,
+                        "done": done,
+                        "endReason": status if done else None,
+                        "messageCount": 0,
+                        "toolCallCount": int(s.get("tool_count") or 0),
+                    })
+                out["children"] = children_out[:SUBAGENT_CHILD_LIMIT]
+                return out
+    except Exception:
+        pass
+
     db_path = get_hermes_home() / "state.db"
     # A worker on a machine that never ran Hermes has no store: an empty poll is the answer.
     if not db_path.exists():
@@ -838,25 +895,26 @@ def op_sessions_list(request):
         limit = 25
     limit = min(max(limit, 1), 200)
 
+    # Prefer the live Gateway RPC; fall back to read-only state.db only when offline.
+    try:
+        import asyncio
+        from hermes_cli.gateway_runtime import attachable, discover_gateway_endpoint
+        from hermes_cli.gateway_client import connect_gateway
+
+        discovery = discover_gateway_endpoint(get_hermes_home(), timeout=0.6)
+        if attachable(discovery) and discovery.endpoint is not None:
+            async def _list():
+                async with connect_gateway(discovery.endpoint) as client:
+                    return await client.rpc("session.list", scope="stored", workspace=cwd, limit=limit)
+
+            res = asyncio.run(asyncio.wait_for(_list(), timeout=4.0))
+            if isinstance(res, dict) and isinstance(res.get("sessions"), list):
+                return {"sessions": res["sessions"]}
+    except Exception:
+        pass
+
     db_path = get_hermes_home() / "state.db"
     if not db_path.exists():
-        # Try gateway if running, otherwise empty list without creating state.db
-        try:
-            import asyncio
-            from hermes_cli.gateway_runtime import attachable, discover_gateway_endpoint
-            from hermes_cli.gateway_client import connect_gateway
-
-            discovery = discover_gateway_endpoint(get_hermes_home(), timeout=0.6)
-            if attachable(discovery) and discovery.endpoint is not None:
-                async def _list():
-                    async with connect_gateway(discovery.endpoint) as client:
-                        return await client.rpc("session.list", scope="stored", workspace=cwd, limit=limit)
-
-                res = asyncio.run(asyncio.wait_for(_list(), timeout=4.0))
-                if isinstance(res, dict) and isinstance(res.get("sessions"), list):
-                    return {"sessions": res["sessions"]}
-        except Exception:
-            pass
         return {"sessions": []}
 
     uri = "file:{}?mode=ro".format(db_path.as_posix())

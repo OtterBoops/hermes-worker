@@ -1076,7 +1076,7 @@ test("a create-mode dispatch pins the model, the reasoning effort and a supporte
       "--create-if-missing",
       "--yolo",
       "--source",
-      "cli",
+      "gui",
       "--provider",
       "opencode-go",
       "--model",
@@ -1128,7 +1128,7 @@ test("a resume-mode dispatch carries only what a resumed session can still accep
       "sess-1",
       "--yolo",
       "--source",
-      "cli",
+      "gui",
     ],
     "a resumed session owns its model, provider, skills and cwd",
   );
@@ -3605,4 +3605,67 @@ test("an inherited core.hooksPath does not redirect the hook guard", async (t) =
     path.resolve(repo, ".git", "hooks"),
     "the guard must watch the repository's hooks, not the sandbox it hands its children",
   );
+});
+
+test("early CLI detach with open delegation skips verifyCommand and warns not to re-dispatch", async (t) => {
+  const runId = `detach-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-detach" });
+  const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-detach-stub-"));
+  const prevHermesBin = process.env.HERMES_BIN;
+  const verifyMarker = path.join(repo, "verify-ran.txt");
+
+  const script = path.join(stubDir, "hermes.cjs");
+  fs.writeFileSync(
+    script,
+    [
+      'process.stderr.write("Session: sess-detach\\n");',
+      'process.stdout.write(JSON.stringify({ type: "assistant", session_id: "sess-detach", message: { content: [{ type: "tool_use", id: "del-1", name: "delegate_task", input: {} }] } }) + "\\n");',
+      // Exit abruptly without emitting a terminal `result` event or writing --usage-file.
+      "process.exit(0);",
+    ].join("\n"),
+  );
+  const bin = path.join(stubDir, process.platform === "win32" ? "hermes.cmd" : "hermes");
+  fs.writeFileSync(
+    bin,
+    process.platform === "win32"
+      ? `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`,
+  );
+  if (process.platform !== "win32") fs.chmodSync(bin, 0o755);
+  process.env.HERMES_BIN = bin;
+  process.env.HERMES_HOME = home;
+  t.after(() => {
+    if (prevHermesBin === undefined) delete process.env.HERMES_BIN;
+    else process.env.HERMES_BIN = prevHermesBin;
+    fs.rmSync(stubDir, { recursive: true, force: true });
+  });
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Fan out work across subagents.",
+    verifyCommand: `node -e "require('fs').writeFileSync('verify-ran.txt', 'yes')"`,
+    runId,
+    fastWaitSeconds: 120,
+    sessionProbe: async () => ({
+      reasoning: null,
+      model: DEFAULT_MODEL,
+      provider: "opencode-go",
+      fallbackActive: false,
+      known: true,
+      tipSessionId: "sess-detach",
+      compactionCount: 0,
+      compactionSummary: null,
+      lastAssistantSummary: null,
+      activeSubagents: 2,
+    }),
+  })) as DispatchResult;
+
+  assert.equal(result.success, false);
+  assert.equal(result.detached, true);
+  assert.equal(result.activeSubagents, 2);
+  assert.equal(result.verifyExitCode, null, "verifyCommand must not run while gateway subagents are still active");
+  assert.equal(fs.existsSync(verifyMarker), false, "verifyCommand must not execute at all on early detach");
+  assert.match(result.message, /detached early/i);
+  assert.match(result.message, /2 subagent\(s\)/i);
+  assert.match(result.message, /Do NOT re-dispatch/i);
 });
