@@ -104,9 +104,9 @@ wait CLI finishes.
 ## Requirements
 
 - Node 26 (uses `node:sqlite`).
-- A local Hermes install (`HERMES_HOME`, default `%LOCALAPPDATA%\hermes`). The interpreter is
-  discovered from the PM dependency environment and probed for `tools.write_approval`; override
-  with `HERMES_PYTHON`.
+- A local Hermes install (`HERMES_HOME`, default `%LOCALAPPDATA%\hermes` on Windows or `~/.hermes`
+  on POSIX). The interpreter is discovered from the PM dependency environment and probed for
+  `tools.write_approval`; override with `HERMES_PYTHON`.
 
 ## Registering with Antigravity
 
