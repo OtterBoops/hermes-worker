@@ -51,11 +51,11 @@ server.registerTool(
         .string()
         .describe(
           "The full task specification for Hermes. Do NOT paste the [WORKER OPERATIONAL " +
-            "BOUNDARY] block into it: the bridge prepends the boundary itself and a prompt that " +
-            "already carries it is passed through unchanged. Write the objective, the files, the " +
-            "acceptance criteria and the verification command. Split multi-file work into " +
-            "workstreams and tell Hermes to fan them out with parallel delegate_task subagents, " +
-            "giving each subagent strictly disjoint file paths.",
+            "BOUNDARY] block into it: the bridge prepends the boundary itself, and only a prompt " +
+            "that already begins with that exact generated block is passed through unchanged. " +
+            "Write the objective, the files, the acceptance criteria and the verification command. " +
+            "Split multi-file work into workstreams and tell Hermes to fan them out with parallel " +
+            "delegate_task subagents, giving each subagent strictly disjoint file paths.",
         ),
       cwd: z.string().optional().describe("Repository path the task belongs to (defaults to the bound project)."),
       conversationId: z

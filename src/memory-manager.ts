@@ -166,7 +166,8 @@ const newFiles = (subsystem: Subsystem, known: Set<string>, inspected: Set<strin
  * The background-review fork writes its pending record in a daemon thread that can outlive the
  * CLI process teardown, so an empty read right after exit is not proof there was no write.
  * Polls without blocking the loop, then keeps listening for one quiet window so siblings staged a
- * moment later land in the same collection. A corrupt file is inspected once and never retried.
+ * moment later land in the same collection. A record that does not parse may still be mid-write,
+ * so it is retried until the deadline; one that never parses is never reported.
  */
 export const collectNewPendingWrites = async (
   before: { memory: Set<string>; skills: Set<string> },
@@ -182,10 +183,10 @@ export const collectNewPendingWrites = async (
     for (const subsystem of SUBSYSTEMS) {
       for (const file of newFiles(subsystem, before[subsystem], inspected[subsystem])) {
         const id = path.basename(file, ".json");
-        inspected[subsystem].add(id);
         const record = readRecord(file);
-        // Unparseable is not activity: it must not extend the wait, and it is not reported.
+        // A failed parse is likely a write in flight, so the id stays eligible for the next poll.
         if (!record) continue;
+        inspected[subsystem].add(id);
         found[subsystem].set(id, record);
         added += 1;
       }

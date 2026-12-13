@@ -32,15 +32,17 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
  * Live tail of the run log. Position is tracked in bytes and decoded through a StringDecoder so a
  * read boundary that lands mid-codepoint emits nothing rather than half a character.
  */
-class LogTail {
+export class LogTail {
   private offset = 0;
   private readonly decoder = new StringDecoder("utf8");
   private handle: number | null = null;
+  private out: NodeJS.WriteStream | null = null;
 
   constructor(private readonly file: string) {}
 
   /** Writes whatever is new to `out`; a missing log is simply nothing to tail yet. */
   pump(out: NodeJS.WriteStream): void {
+    this.out = out;
     let size: number;
     try {
       if (this.handle === null) {
@@ -67,7 +69,7 @@ class LogTail {
 
   close(): void {
     const trailing = this.decoder.end();
-    if (trailing) process.stdout.write(trailing);
+    if (trailing) (this.out ?? process.stdout).write(trailing);
     if (this.handle !== null) {
       try {
         fs.closeSync(this.handle);

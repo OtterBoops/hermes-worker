@@ -57,10 +57,18 @@ const STALE_RUN_ENTRY = /\.(json|tmp|log)$/;
 /** The conversation map is a shared record, not a run: pruning it would forget every live thread. */
 export const CONVERSATION_SESSIONS_FILE = "conversation-sessions.json";
 
+/** The run id an entry belongs to: a record and its log share it, a per-write temp names none. */
+const runEntryId = (entry: string): string | null => {
+  if (entry.endsWith(".json")) return entry.slice(0, -".json".length);
+  if (entry.endsWith(".log")) return entry.slice(0, -".log".length);
+  return null;
+};
+
 /** Age is not evidence of death: a record whose worker pid still answers must survive every prune. */
 const holdsLiveWorker = (entry: string): boolean => {
-  if (!entry.endsWith(".json")) return false;
-  const state = readRunState(entry.slice(0, -".json".length));
+  const runId = runEntryId(entry);
+  if (runId === null) return false;
+  const state = readRunState(runId);
   return state !== null && state.status === "running" && isPidAlive(state.workerPid);
 };
 
@@ -313,28 +321,45 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 const conversationLockPath = (): string => path.join(RUN_STATE_DIR, CONVERSATION_LOCK_FILE);
 
-const releaseConversationLock = async (): Promise<void> => {
+interface LockSnapshot {
+  raw: string;
+  mtimeMs: number;
+}
+
+/** Releasing is compare-and-remove: delete only when the bytes still name the owner that judged them. */
+export const releaseConversationLock = async (expectedOwner: string): Promise<boolean> => {
+  let current: string;
+  try {
+    current = await fsp.readFile(conversationLockPath(), "utf8");
+  } catch {
+    // Gone already: nothing this owner owns is left to remove.
+    return false;
+  }
+  if (current !== expectedOwner) return false;
   await fsp.rm(conversationLockPath(), { force: true }).catch(() => undefined);
+  return true;
+};
+
+/** One read of the lock's bytes and mtime, so abandonment is judged from a single snapshot. */
+const readLockSnapshot = async (): Promise<LockSnapshot | null> => {
+  try {
+    const raw = await fsp.readFile(conversationLockPath(), "utf8");
+    const mtimeMs = (await fsp.stat(conversationLockPath())).mtimeMs;
+    return { raw, mtimeMs };
+  } catch {
+    return null;
+  }
 };
 
 /**
  * A holder that crashed leaves its lock behind. The pid it wrote is the proof: an id that no longer
  * answers means the section it was protecting died with it, and waiting would stall every write.
  */
-const lockIsAbandoned = async (): Promise<boolean> => {
-  let owner: string;
-  let mtimeMs: number;
-  try {
-    owner = await fsp.readFile(conversationLockPath(), "utf8");
-    mtimeMs = (await fsp.stat(conversationLockPath())).mtimeMs;
-  } catch {
-    // Gone between the failed create and this read: its holder released it, so try the create again.
-    return true;
-  }
-  const pid = Number.parseInt(owner.trim(), 10);
+const snapshotIsAbandoned = (snapshot: LockSnapshot): boolean => {
+  const pid = Number.parseInt(snapshot.raw.trim(), 10);
   if (Number.isFinite(pid) && pid > 0) return !isPidAlive(pid);
   // A lock whose owner has not written its pid yet is only old, never abandoned.
-  return Date.now() - mtimeMs > LOCK_STALE_MS;
+  return Date.now() - snapshot.mtimeMs > LOCK_STALE_MS;
 };
 
 /**
@@ -359,10 +384,10 @@ const withConversationLock = async <T>(work: () => Promise<T>): Promise<T> => {
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (await lockIsAbandoned()) {
-        await releaseConversationLock();
-        continue;
-      }
+      const snapshot = await readLockSnapshot();
+      // Gone between the failed create and this read: its holder released it, so try the create again.
+      if (snapshot === null) continue;
+      if (snapshotIsAbandoned(snapshot) && (await releaseConversationLock(snapshot.raw))) continue;
       if (Date.now() > deadline) {
         // Refusing the write would lose the caller's binding outright, and the section being waited
         // on is a read plus one rename: a holder still inside it this long is stuck, not busy.
@@ -376,7 +401,7 @@ const withConversationLock = async <T>(work: () => Promise<T>): Promise<T> => {
     return await work();
   } finally {
     // Only the process that took the lock releases it: a timed-out waiter owns nothing here.
-    if (owned) await releaseConversationLock();
+    if (owned) await releaseConversationLock(String(process.pid));
   }
 };
 

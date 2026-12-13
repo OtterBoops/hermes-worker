@@ -18,7 +18,8 @@ export const hermesAgentRoot = (): string => path.join(hermesHome(), "hermes-age
 
 /**
  * Hermes' own `.env` is not loaded into this process, so a probe that needs a provider key has to
- * read the file. Parsed narrowly: `KEY=value`, quotes stripped, `#` starts a comment line.
+ * read the file. Parsed narrowly: `KEY=value` with an optional `export ` prefix, quotes stripped,
+ * `#` starts a comment line.
  */
 export const readHermesEnv = (name: string): string | null => {
   let raw: string;
@@ -32,7 +33,8 @@ export const readHermesEnv = (name: string): string | null => {
     if (!trimmed || trimmed.startsWith("#")) continue;
     const eq = trimmed.indexOf("=");
     if (eq <= 0) continue;
-    if (trimmed.slice(0, eq).trim() !== name) continue;
+    const key = trimmed.slice(0, eq).trim().replace(/^export\s+/, "");
+    if (key !== name) continue;
     // Only a matched pair is quoting: a stray quote is part of the value, not something to strip.
     const value = trimmed.slice(eq + 1).trim().replace(/^(["'])(.*)\1$/, "$2");
     return value.length > 0 ? value : null;
@@ -78,6 +80,12 @@ const exists = (candidate: string): boolean => {
     return false;
   }
 };
+
+/**
+ * A bare command (python3, py) has no path to stat, so only an absolute cached path is re-checked.
+ */
+export const cachedInterpreterIsUsable = (cached: string): boolean =>
+  !path.isAbsolute(cached) || exists(cached);
 
 const listDirs = (parent: string): string[] => {
   try {
@@ -171,14 +179,15 @@ const probePython = async (): Promise<string> => {
 };
 
 /**
- * Memoised per (HERMES_HOME, HERMES_PYTHON) and re-validated on every hit: a Hermes update can
- * delete the venv out from under a long-lived MCP process. Concurrent callers share one probe.
+ * Memoised per (HERMES_HOME, HERMES_PYTHON) and re-validated on every hit only when the cached
+ * value names an absolute path: a Hermes update can delete the venv out from under a long-lived
+ * MCP process, while a bare command is not statable. Concurrent callers share one probe.
  */
 export const resolveHermesPython = async (): Promise<string> => {
   const key = cacheKey();
   const cached = resolvedPython.get(key);
   if (cached) {
-    if (exists(cached)) return cached;
+    if (cachedInterpreterIsUsable(cached)) return cached;
     resolvedPython.delete(key);
   }
 

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { isWindows, run } from "../src/exec.js";
 import {
+  cachedInterpreterIsUsable,
   hermesCommand,
   hermesExe,
   pythonCandidates,
@@ -65,6 +66,40 @@ test("readHermesEnv strips only a matched quote pair", (t) => {
 test("readHermesEnv returns null when there is no .env", (t) => {
   withHome(t);
   assert.equal(readHermesEnv("OPENCODE_GO_API_KEY"), null);
+});
+
+test("readHermesEnv accepts an optional export prefix", (t) => {
+  const home = withHome(t);
+  fs.writeFileSync(
+    path.join(home, ".env"),
+    [
+      "export EXPORTED_KEY=oc_sk_exported",
+      'export   SPACED_KEY="oc_sk_spaced"',
+      "export=1",
+      "PLAIN_KEY=oc_sk_plain",
+    ].join("\n"),
+    "utf8",
+  );
+
+  assert.equal(readHermesEnv("EXPORTED_KEY"), "oc_sk_exported");
+  assert.equal(readHermesEnv("SPACED_KEY"), "oc_sk_spaced");
+  // A key literally named `export` must survive: only `export` plus whitespace is a prefix.
+  assert.equal(readHermesEnv("export"), "1");
+  assert.equal(readHermesEnv("PLAIN_KEY"), "oc_sk_plain");
+});
+
+test("cachedInterpreterIsUsable trusts a bare command and re-checks an absolute path", (t) => {
+  const home = withHome(t);
+  const present = path.join(home, "python3");
+  fs.writeFileSync(present, "", "utf8");
+  const missing = path.join(home, "gone", "python3");
+
+  assert.equal(cachedInterpreterIsUsable("python3"), true);
+  assert.equal(cachedInterpreterIsUsable("py"), true);
+  assert.equal(cachedInterpreterIsUsable(present), true);
+  assert.equal(cachedInterpreterIsUsable(missing), false);
+  // A relative path with a separator is still not statable as a command, so it is trusted.
+  assert.equal(cachedInterpreterIsUsable("venv/bin/python3"), true);
 });
 
 test("hermesCommand runs a script-shaped HERMES_BIN through node", (t) => {

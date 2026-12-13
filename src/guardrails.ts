@@ -79,6 +79,30 @@ const isMissing = (error: unknown): boolean => {
 };
 
 /**
+ * A dangling link has no realpath, so its written target is judged by its nearest existing ancestor.
+ * Unreadable links fail closed.
+ */
+const danglingLinkEscapes = (link: string, realRoot: string): boolean => {
+  let resolved: string;
+  try {
+    resolved = path.resolve(path.dirname(link), fs.readlinkSync(link));
+  } catch {
+    return true;
+  }
+  let existing = resolved;
+  for (;;) {
+    try {
+      return !isInside(realRoot, fs.realpathSync(existing));
+    } catch (error) {
+      if (!isMissing(error)) return true;
+      const parent = path.dirname(existing);
+      if (parent === existing) return true;
+      existing = parent;
+    }
+  }
+};
+
+/**
  * A junction or symlink in any component escapes the worktree even when the string stays
  * contained, so the physical path is checked too. Unreadable existing paths fail closed.
  */
@@ -100,6 +124,7 @@ const physicalEscape = (root: string, target: string, realRoot: string): boolean
       if (!isInside(realRoot, fs.realpathSync(current))) return true;
     } catch (error) {
       if (!isMissing(error)) return true;
+      if (danglingLinkEscapes(current, realRoot)) return true;
     }
   }
 
@@ -223,9 +248,9 @@ export const WORKER_BOUNDARY = [
 
 /**
  * Idempotent because a guarded prompt can be forwarded into another worker: re-prepending would
- * stack a second contract whose subagent rules disagree with the first. Only a boundary at the head
- * of the prompt is one this function added; a prompt that merely names the block must still be
- * guarded, or quoting the marker would be a way to run without a contract.
+ * stack a second contract whose subagent rules disagree with the first. Only a prompt that already
+ * begins with the exact generated block is passed through; a bare marker or a partial header is not
+ * a guarded prompt, so quoting the marker cannot buy a run without a contract.
  */
 export const injectWorkerBoundary = (prompt: string): string =>
-  prompt.trimStart().startsWith(BOUNDARY_MARKER) ? prompt : `${WORKER_BOUNDARY}\n\n${prompt}`;
+  prompt.trimStart().startsWith(WORKER_BOUNDARY) ? prompt : `${WORKER_BOUNDARY}\n\n${prompt}`;

@@ -512,6 +512,25 @@ test("a corrupt pending record neither stalls collection nor appears in results"
   assert.ok(quietElapsed < 1_500, `deadline must bound the wait (took ${quietElapsed}ms)`);
 });
 
+test("a record that is mid-write is retried and collected once it parses", async (t) => {
+  const sandbox = await makeSandbox(t);
+  const before = snapshotPendingIds();
+  sandbox.writeRaw("mid88888", '{"id":"mid88888","subsystem":"memory","payload":{"action":"add","content":"Incompl');
+
+  const staging = new Promise<void>((resolve) => {
+    setTimeout(() => {
+      sandbox.write("mid88888", { action: "add", target: "memory", content: "Complete record." });
+      resolve();
+    }, 250);
+  });
+
+  const created = await collectNewPendingWrites(before, 1_000);
+  await staging;
+
+  assert.deepEqual(created.map((record) => record.id), ["mid88888"]);
+  assert.equal(created[0].ops?.[0].content, "Complete record.");
+});
+
 test("a legacy new_text record is collected with its real content", async (t) => {
   const sandbox = await makeSandbox(t);
   const before = snapshotPendingIds();

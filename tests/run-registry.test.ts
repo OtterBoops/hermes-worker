@@ -14,6 +14,7 @@ import {
   pruneStaleRuns,
   readConversationSession,
   readRunState,
+  releaseConversationLock,
   runLogPath,
   runStatePath,
   writeConversationSession,
@@ -70,6 +71,23 @@ test("pruneStaleRuns never removes a record whose worker pid still answers", asy
   assert.equal(readRunState(liveId)?.workerPid, process.pid, "the surviving record is still readable");
   assert.equal(fs.existsSync(runStatePath(deadId)), false, "an abandoned record must still be reaped");
   assert.equal(fs.existsSync(runStatePath(doneId)), false, "a finished record must still be reaped");
+});
+
+test("pruneStaleRuns keeps the log of a live worker alongside its record", async (t) => {
+  const runId = uniqueId("prune-live-log");
+  fs.mkdirSync(RUN_STATE_DIR, { recursive: true });
+  t.after(async () => clearRunState(runId));
+
+  await writeRunState(runningState(runId, { workerPid: process.pid }));
+  fs.writeFileSync(runLogPath(runId), "line one\nline two\n", "utf8");
+  backdate(runStatePath(runId), 48);
+  backdate(runLogPath(runId), 48);
+
+  await pruneStaleRuns(60 * 60 * 1000);
+
+  assert.equal(fs.existsSync(runStatePath(runId)), true, "a live worker's record survives");
+  assert.equal(fs.existsSync(runLogPath(runId)), true, "the log of a live worker is still its live tail");
+  assert.equal(readRunState(runId)?.workerPid, process.pid, "the surviving record is still readable");
 });
 
 test("readRunState rejects a record that does not name its own run and status", (t) => {
@@ -341,6 +359,27 @@ test("a lock left by a dead holder is reaped instead of blocking the map", async
     "a dead holder must not block the next write",
   );
   assert.equal(fs.existsSync(lockPath), false, "the reaped lock is released again");
+});
+
+test("releaseConversationLock removes the lock only for the exact owner that judged it", async (t) => {
+  const lockPath = path.join(RUN_STATE_DIR, CONVERSATION_LOCK_FILE);
+  fs.mkdirSync(RUN_STATE_DIR, { recursive: true });
+  t.after(() => fs.rmSync(lockPath, { force: true }));
+
+  fs.writeFileSync(lockPath, String(DEAD_PID), "utf8");
+  const judged = fs.readFileSync(lockPath, "utf8");
+  // A faster waiter judged the same dead lock and already took it over with its own pid.
+  fs.writeFileSync(lockPath, String(process.pid), "utf8");
+
+  assert.equal(
+    await releaseConversationLock(judged),
+    false,
+    "a stale judgment must not delete the lock another waiter now owns",
+  );
+  assert.equal(fs.readFileSync(lockPath, "utf8"), String(process.pid), "the faster waiter's lock survives");
+
+  assert.equal(await releaseConversationLock(String(process.pid)), true, "the current owner releases its own lock");
+  assert.equal(fs.existsSync(lockPath), false, "the released lock is gone");
 });
 
 test("repoRoot matching ignores case and trailing separators exactly as the platform does", async (t) => {

@@ -23,7 +23,8 @@ const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const TRUNCATION_MARKER = "[output truncated at 16MB]";
 /** Exported so a second spawn wrapper settles on the same 'exit'-plus-grace budget. */
 export const EXIT_GRACE_MS = 200;
-const KILL_FALLBACK_MS = 500;
+/** Exported so a second spawn wrapper still settles when its kill reaches nothing. */
+export const KILL_FALLBACK_MS = 500;
 
 interface Capture {
   text: string;
@@ -148,6 +149,10 @@ export const run = (
       if (graceTimer) clearTimeout(graceTimer);
       if (fallbackTimer) clearTimeout(fallbackTimer);
       timeoutTimer = graceTimer = fallbackTimer = null;
+      // A detached grandchild that inherited the pipes keeps them open after this child is gone:
+      // dropping our ends is what lets the caller's process exit.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
       resolve({
         code,
         stdout: stdout.text,

@@ -17,11 +17,11 @@ pnpm test          # node --test against tests/*.test.ts
 
 | Tool | Purpose |
 |---|---|
-| `hermes_dispatch` | Run a task on Hermes inside a worktree branched from local `HEAD`. Supports `autoApply: true` to land clean verified diffs automatically. Returns the diff, session id, tool summary, DeepSeek reasoning and any staged memory writes. |
+| `hermes_dispatch` | Run a task on Hermes directly in the repository checkout Antigravity has open. Snapshots the working tree before and after the run and returns the diff of exactly what Hermes changed, the session id, tool summary, DeepSeek reasoning and any staged memory writes. Multi-turn via `conversationId`, `resumeSessionId`, `newSession` and `maxCompacts`; `verifyCommand` feeds a failing check back as the next turn's task. |
 | `hermes_pending_writes` | `list` / `preview` / `diagnose` / `salvage` / `approve` / `reject` against Hermes' `write_approval` queue. |
 | `hermes_inspect_memory` | `MEMORY.md` / `USER.md` contents, entry counts and character usage, gate state, queue depth. |
-| `hermes_worktree_action` | `apply` a run's diff with `git apply --3way`, `discard` it, or `cancel` a live run (kills its process tree, then removes the worktree). `apply` and `discard` both remove the worktree and temporary branch. |
-| `hermes_prune_worktrees` | Sweep `.worktrees/agy-*` directories no running run owns, and prune git's worktree records. Leaves a running run's worktree and every branch untouched. |
+| `hermes_worktree_action` | `discard` reverts the checkout to the tree the run started from, scoped to the run's own changes; `cancel` stops a live run's process tree and then reverts the same way. `apply` is legacy only: a snapshot run is already in the checkout, so it refuses. |
+| `hermes_prune_worktrees` | Sweep legacy `.worktrees/agy-*` directories no running run owns, and prune git's worktree records. Dispatches no longer create worktrees; a running run's worktree and every branch are left untouched. |
 | `hermes_list_sessions` | Recent Hermes sessions, optionally scoped to a project path. |
 
 ## How a dispatch runs
@@ -29,33 +29,33 @@ pnpm test          # node --test against tests/*.test.ts
 1. The prompt is scanned for credentials; anything that looks like a token or private key aborts
    before git is touched.
 2. The Antigravity workspace is resolved to a Hermes project (provisioned with
-   `hermes project create` when absent).
-3. `git worktree add -b hermes/agy-<runId> <repo>/.worktrees/agy-<runId> HEAD` — `.worktrees/` is
-   recorded in `.git/info/exclude`, never in the tracked `.gitignore`.
-4. The caller's uncommitted work is ported into that worktree and committed as
-   `[AGY-BASE] Working tree baseline snapshot`: tracked changes as a `git diff HEAD --binary` patch,
-   untracked files copied (skipping `.git`, `.worktrees`, `node_modules` and blocked secret paths).
-   The dispatch's `baseSha` is that baseline commit, so `git diff <baseSha>` reports strictly what
-   Hermes changed and never re-reports the caller's in-progress edits.
-5. `hermes chat --query-file … --format stream-json --in <worktree> -c <title> --create-if-missing
-   --yolo --source cli --provider opencode-go --model deepseek-v4.1-flash --reasoning high`
-   runs the turn on the shared gateway, so Desktop streams it live. Model, reasoning and provider
-   are pinned defaults; the caller can override model/reasoning per dispatch.
+   `hermes project create` when absent), and the git toplevel pins the repository root.
+3. The working tree is captured as a git tree object through a throwaway index, so the caller's own
+   `.git/index` is never touched. Tracked changes and untracked files are part of that baseline
+   (blocked secret paths are skipped), so `git diff <baselineTreeSha>` reports strictly what Hermes
+   changed and never re-reports the caller's in-progress edits.
+4. `hermes chat --query-file … --format stream-json --in <repository> -c <title> --create-if-missing
+   --yolo --source gui --provider opencode-go --model deepseek-v4.1-flash --reasoning high` runs the
+   turn directly in the checkout on the shared gateway, so Desktop streams it live. Model, reasoning
+   and provider are pinned defaults; the caller can override model/reasoning per dispatch.
+5. A second turn of the same conversation resumes the session the last turn left behind and is told
+   what changed under it since then. `resumeSessionId` continues a specific session, `newSession`
+   starts fresh, and a session compacted `maxCompacts` times is rotated into a fresh session carrying
+   a handoff note. With `verifyCommand`, the command runs in the checkout after every turn and a
+   failing exit is fed back as the next turn's task.
 6. If the Go allowance is refused (quota exhausted), the dispatch fails closed: `success: false`,
-   `modelFallback: true`, and a `warning` naming the fallback model. No diff is produced and no
-   worktree is kept for review — Antigravity never sees fallback-model output presented as work
-   from the pinned model.
-7. Modified files are checked against the guardrails. A violation destroys the worktree; an empty
-   run cleans up after itself; when `autoApply: true` is set, clean diffs are applied to the working
-   checkout immediately; otherwise the worktree is kept for review. An applied run returns no diff
-   body (`diffOmitted: true`) because the change is already on the checkout; pass `includeDiff: true`
-   when the caller still needs to read it, or `includeDiff: false` to omit it from a review-kept run.
-8. The session's `cwd` / `git_repo_root` are re-anchored to the repository root so the thread stays
-   resumable after the worktree is pruned. The same read reports the model that actually answered:
-   Hermes falls back (429 from the pinned provider) without failing the run, so `model`,
-   `provider` and `modelFallback` are returned and a downgraded run also carries a `warning`.
+   `modelFallback: true`, and a `warning` naming the fallback model. The run's changes are reverted,
+   so Antigravity never sees fallback-model output presented as work from the pinned model.
+7. Modified files are checked against the guardrails. A violation reverts the run's own changes and
+   reports the paths; an empty run leaves the checkout as it was. Otherwise the changes stay in the
+   checkout, and `hermes_worktree_action action=discard runHandle=agy-<runId>` reverts exactly those
+   changes.
+8. The conversation binding records the tree the turn ended on, so the next turn resumes against it.
+   The same read reports the model that actually answered: Hermes falls back (429 from the pinned
+   provider) without failing the run, so `model`, `provider` and `modelFallback` are returned and a
+   downgraded run also carries a `warning`.
 
-`--source cli`, not `antigravity`: the gateway only admits its own surface vocabulary
+`--source gui`, not `antigravity`: the gateway only admits its own surface vocabulary
 (`cli`, `tui`, `gui`, `acp`, `tool`, `oneshot`) and refuses anything else, while `oneshot` would
 hide the session from Desktop pickers.
 
@@ -87,7 +87,7 @@ table and one sentinel line:
 | agy_quota | gemini-argon-wtu-weekly 3% @ 2026-11-14T10:09:42Z · gemini-weekly 16% @ 2026-11-14T10:12:32Z |
 
 <<<HERMES_DISPATCH_COMPLETE:20261108234625-4u18>>>
-1 file(s) changed on hermes/agy-20261108234625-4u18 in 22.4s. Apply with hermes_worktree_action. [session: sess-1] [tokens: 140]
+1 file(s) changed in /home/user/project in 22.4s. Revert with hermes_worktree_action action=discard runHandle=agy-20261108234625-4u18. [session: sess-1] [tokens: 140]
 ```
 
 The `opencode` and `agy_quota` rows come from probes that spend no model tokens. The opencode row
@@ -104,9 +104,9 @@ wait CLI finishes.
 ## Requirements
 
 - Node 26 (uses `node:sqlite`).
-- A local Hermes install (`HERMES_HOME`, default `%LOCALAPPDATA%\hermes`). The interpreter is
-  discovered from the PM dependency environment and probed for `tools.write_approval`; override
-  with `HERMES_PYTHON`.
+- A local Hermes install (`HERMES_HOME`, default `%LOCALAPPDATA%\hermes` on Windows or `~/.hermes`
+  on POSIX). The interpreter is discovered from the PM dependency environment and probed for
+  `tools.write_approval`; override with `HERMES_PYTHON`.
 
 ## Registering with Antigravity
 
