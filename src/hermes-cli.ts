@@ -2172,6 +2172,9 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         // Each turn writes its own ledger: one left from the previous turn would be read as this
         // turn's attribution and as proof it finished rather than detached.
         await fsp.rm(usageFile, { force: true }).catch(() => undefined);
+        // The session probe above awaited the store: a cancel that arrived during it has already
+        // reverted the checkout, so the turn must not spawn into it.
+        if (isRunCancelled(runId)) return cancelled();
         const args = buildChatArgs({
           promptFile,
           repoRoot,
@@ -2577,6 +2580,9 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
    */
   const publishChildPid = (pid: number | null): Promise<void> => {
     live.childPid = pid;
+    // A cancel can land between the pipeline's pre-spawn check and this callback: the record is
+    // already terminal, so the child that just started must not run against a reverted checkout.
+    if (pid !== null && isRunCancelled(runId)) killProcessTree(pid);
     stateQueue = stateQueue.then(async () => {
       const current = readRunState(runId);
       if (!current) return;

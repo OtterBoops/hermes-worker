@@ -2350,6 +2350,47 @@ test("cancel deletes a blocked file the killed run created", async (t) => {
   assert.equal(fs.existsSync(path.join(repo, ".env")), false, "the killed run's secret is deleted by the cancel revert");
 });
 
+test("a cancel landing while the session probe runs stops the next turn before it spawns", async (t) => {
+  const runId = `cancel-probe-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, callsPath } = await makeDispatchRepo(t, { sessionId: "sess-cancel-probe" });
+  t.after(() => clearRunState(runId));
+
+  let cancelOk = false;
+  let cancelMessage = "";
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Do the work.",
+    resumeSessionId: "sess-cancel-probe",
+    runId,
+    fastWaitSeconds: 120,
+    sessionProbe: async () => {
+      // Wait until the dispatch has published its running record, then cancel from another call.
+      for (let attempt = 0; attempt < 200 && readRunState(runId) === null; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const cancelOutcome = await manageWorktree({ action: "cancel", cwd: repo, runHandle: `agy-${runId}` });
+      cancelOk = cancelOutcome.success;
+      cancelMessage = cancelOutcome.message;
+      return {
+        reasoning: null,
+        model: DEFAULT_MODEL,
+        provider: "opencode-go",
+        fallbackActive: false,
+        known: true,
+        tipSessionId: "sess-cancel-probe",
+        compactionCount: 0,
+        compactionSummary: null,
+        lastAssistantSummary: null,
+        activeSubagents: 0,
+      };
+    },
+  })) as DispatchResult;
+
+  assert.equal(cancelOk, true, cancelMessage);
+  assert.equal(readStubCalls(callsPath).length, 0, "no turn may spawn into a checkout the cancel reverted");
+  assert.equal(result.cancelled, true);
+});
+
 /**
  * The verification command is a child of this process too, and it holds the checkout for minutes. If
  * it is not published as the run's child, a cancel kills the Hermes turn's pid instead — a process
