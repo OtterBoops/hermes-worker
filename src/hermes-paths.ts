@@ -49,17 +49,13 @@ export const hermesExe = (): string => {
 };
 
 /**
- * Windows cannot exec a `.js` entrypoint, and a `.cmd`/`.bat` wrapper is refused by spawn without a
- * shell, so a script-shaped HERMES_BIN goes through node or the command interpreter instead.
+ * Windows cannot exec a `.js` entrypoint, so a script-shaped HERMES_BIN goes through node. A
+ * `.cmd`/`.bat` is returned as itself: cross-spawn runs the wrapper through the command interpreter
+ * with cmd-safe quoting, where a hand-built `cmd /c` line splits on a path or argument with spaces.
  */
 export const hermesCommand = (): { file: string; prefixArgs: string[] } => {
   const bin = hermesExe();
   if (/\.[cm]?js$/i.test(bin)) return { file: process.execPath, prefixArgs: [bin] };
-  // spawn() refuses a batch file, so cmd.exe runs it; /c without /s keeps the quotes node adds
-  // around a path with spaces, which cmd /s would strip and split on.
-  if (isWindows && /\.(cmd|bat)$/i.test(bin)) {
-    return { file: process.env.ComSpec || "cmd.exe", prefixArgs: ["/d", "/c", bin] };
-  }
   return { file: bin, prefixArgs: [] };
 };
 

@@ -363,6 +363,92 @@ def op_diagnose(request):
     return _diagnose_records(store, subsystem, only_id)
 
 
+def _salvage_record(store, rec):
+    """Salvage one memory record; a malformed record raises and the caller keeps it in place."""
+    record_id = _safe_record_id(rec)
+    if record_id is None:
+        return {
+            "id": rec.get("id") if isinstance(rec.get("id"), str) else "",
+            "outcome": "unchanged",
+            "kept": 0,
+            "dropped": 0,
+            "unresolvable_ops": [],
+            "message": "record id is not a bare token; the record was left in place",
+        }
+    payload = rec.get("payload")
+    if not isinstance(payload, dict):
+        payload = {}
+    target = payload.get("target") or "memory"
+    entries, limit = _entries_and_limit(store, target)
+    if entries is None:
+        return {
+            "id": rec.get("id"),
+            "outcome": "unchanged",
+            "kept": 0,
+            "dropped": 0,
+            "unresolvable_ops": [],
+            "message": "unknown target '{}'; the record was left in place".format(target),
+        }
+    ops = _ops(payload)
+    results = _classify_ops(ops, entries, limit)
+
+    kept, dropped, unresolvable = [], [], []
+    for op, result in zip(ops, results):
+        if result["status"] == "REDUNDANT_NOOP":
+            dropped.append(result)
+        elif result["status"] == "CONFLICT":
+            unresolvable.append(result)
+        else:
+            patched = dict(op)
+            if result["status"] == "REBINDABLE" and result["rebind_to"]:
+                patched["matched_entry"] = result["rebind_to"]
+            kept.append(patched)
+
+    if not kept and dropped and not unresolvable:
+        wa.discard_pending("memory", record_id)
+        return {
+            "id": rec.get("id"),
+            "outcome": "auto_pruned_redundant",
+            "kept": 0,
+            "dropped": len(dropped),
+            "unresolvable_ops": [],
+            "message": "every operation was already reflected in memory; record discarded",
+        }
+
+    if not kept:
+        return {
+            "id": rec.get("id"),
+            "outcome": "unchanged",
+            "kept": 0,
+            "dropped": len(dropped),
+            "unresolvable_ops": unresolvable,
+            "message": "no approvable operation; the record was left in place",
+        }
+
+    if (payload.get("action") or "") == "batch":
+        new_payload = dict(payload)
+        new_payload["operations"] = kept
+    else:
+        new_payload = dict(kept[0])
+        if "target" in payload:
+            new_payload["target"] = payload["target"]
+
+    changed = new_payload != payload
+    if changed:
+        updated = dict(rec)
+        updated["payload"] = new_payload
+        atomic_json_write(wa._pending_path("memory", record_id), updated)
+
+    return {
+        "id": rec.get("id"),
+        "outcome": "rewritten" if changed else "unchanged",
+        "kept": len(kept),
+        "dropped": len(dropped),
+        "unresolvable_ops": unresolvable,
+        "message": "record is now approvable" if changed else "record already approvable",
+    }
+
+
 def op_salvage(request):
     subsystem = _check_subsystem(request.get("subsystem") or "memory")
     if subsystem == "skills":
@@ -375,92 +461,17 @@ def op_salvage(request):
     for rec in wa.list_pending("memory"):
         if target_id != "all" and rec.get("id") != target_id:
             continue
-        record_id = _safe_record_id(rec)
-        if record_id is None:
+        try:
+            outcomes.append(_salvage_record(store, rec))
+        except Exception as exc:  # one unreadable record must not fail the whole salvage
             outcomes.append({
                 "id": rec.get("id") if isinstance(rec.get("id"), str) else "",
                 "outcome": "unchanged",
                 "kept": 0,
                 "dropped": 0,
                 "unresolvable_ops": [],
-                "message": "record id is not a bare token; the record was left in place",
+                "message": "unreadable pending record: {}: {}".format(type(exc).__name__, exc),
             })
-            continue
-        payload = rec.get("payload")
-        if not isinstance(payload, dict):
-            payload = {}
-        target = payload.get("target") or "memory"
-        entries, limit = _entries_and_limit(store, target)
-        if entries is None:
-            outcomes.append({
-                "id": rec.get("id"),
-                "outcome": "unchanged",
-                "kept": 0,
-                "dropped": 0,
-                "unresolvable_ops": [],
-                "message": "unknown target '{}'; the record was left in place".format(target),
-            })
-            continue
-        ops = _ops(payload)
-        results = _classify_ops(ops, entries, limit)
-
-        kept, dropped, unresolvable = [], [], []
-        for op, result in zip(ops, results):
-            if result["status"] == "REDUNDANT_NOOP":
-                dropped.append(result)
-            elif result["status"] == "CONFLICT":
-                unresolvable.append(result)
-            else:
-                patched = dict(op)
-                if result["status"] == "REBINDABLE" and result["rebind_to"]:
-                    patched["matched_entry"] = result["rebind_to"]
-                kept.append(patched)
-
-        if not kept and dropped:
-            wa.discard_pending("memory", record_id)
-            outcomes.append({
-                "id": rec.get("id"),
-                "outcome": "auto_pruned_redundant",
-                "kept": 0,
-                "dropped": len(dropped),
-                "unresolvable_ops": [],
-                "message": "every operation was already reflected in memory; record discarded",
-            })
-            continue
-
-        if not kept:
-            outcomes.append({
-                "id": rec.get("id"),
-                "outcome": "unchanged",
-                "kept": 0,
-                "dropped": 0,
-                "unresolvable_ops": unresolvable,
-                "message": "no approvable operation; the record was left in place",
-            })
-            continue
-
-        if (payload.get("action") or "") == "batch":
-            new_payload = dict(payload)
-            new_payload["operations"] = kept
-        else:
-            new_payload = dict(kept[0])
-            if "target" in payload:
-                new_payload["target"] = payload["target"]
-
-        changed = new_payload != payload
-        if changed:
-            updated = dict(rec)
-            updated["payload"] = new_payload
-            atomic_json_write(wa._pending_path("memory", record_id), updated)
-
-        outcomes.append({
-            "id": rec.get("id"),
-            "outcome": "rewritten" if changed else "unchanged",
-            "kept": len(kept),
-            "dropped": len(dropped),
-            "unresolvable_ops": unresolvable,
-            "message": "record is now approvable" if changed else "record already approvable",
-        })
 
     return {"id": target_id, "outcomes": outcomes}
 
@@ -801,8 +812,9 @@ def op_subagent_activity(request):
         "messages": [],
     }
 
-    # Prefer the live Gateway RPC over opening state.db directly; fall back to read-only SQLite
-    # only when the Gateway is offline (e.g. headless/offline test fixtures).
+    # Prefer the live Gateway RPC for the child list, but still read messages and the cursor from
+    # the store: the list RPC has no message tail, and returning early starved the live log.
+    children_from_gateway = False
     try:
         import asyncio
         from hermes_cli.gateway_runtime import attachable, discover_gateway_endpoint
@@ -836,7 +848,7 @@ def op_subagent_activity(request):
                         "toolCallCount": int(s.get("tool_count") or 0),
                     })
                 out["children"] = children_out[:SUBAGENT_CHILD_LIMIT]
-                return out
+                children_from_gateway = True
     except Exception:
         pass
 
@@ -849,7 +861,8 @@ def op_subagent_activity(request):
     try:
         conn = sqlite3.connect("file:{}?mode=ro".format(db_path.as_posix()), uri=True, timeout=3.0)
         conn.row_factory = sqlite3.Row
-        out["children"] = _subagent_children(conn, scope, scope_args)
+        if not children_from_gateway:
+            out["children"] = _subagent_children(conn, scope, scope_args)
         children = "SELECT id FROM sessions WHERE {}".format(scope)
         if since_id is None:
             row = conn.execute(

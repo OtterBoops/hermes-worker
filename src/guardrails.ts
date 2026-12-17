@@ -56,6 +56,20 @@ export interface ModificationVerdict {
 
 const toPosix = (value: string): string => value.replace(/\\/g, "/");
 
+/**
+ * Win32 path normalization strips trailing spaces and dots from each component, so `.env ` or
+ * `.ssh /id_rsa` can resolve to the real secret file when passed to a Windows API.
+ */
+export const normalizeGuardrailPath = (posix: string): string => {
+  if (!isWindows) return posix;
+  const trailingSlash = posix.endsWith("/") ? "/" : "";
+  const segments = posix
+    .split("/")
+    .filter(Boolean)
+    .map((segment) => (segment === "." || segment === ".." ? segment : segment.replace(/[ .]+$/, "")));
+  return segments.join("/") + trailingSlash;
+};
+
 const comparisons = isWindows
   ? (value: string) => value.toLowerCase()
   : (value: string) => value;
@@ -160,15 +174,16 @@ export const validateModifiedFiles = (files: string[], repoRoot: string): Modifi
   for (const file of files) {
     if (!file.trim()) continue;
     const absolute = path.resolve(root, file);
-    const relative = toPosix(path.relative(root, absolute));
+    const rawRelative = toPosix(path.relative(root, absolute));
+    const relative = normalizeGuardrailPath(rawRelative);
     const base = path.posix.basename(relative);
 
-    if (!isInside(root, absolute) || relative.startsWith("../") || path.isAbsolute(relative)) {
+    if (!isInside(root, absolute) || rawRelative.startsWith("../") || path.isAbsolute(rawRelative)) {
       violations.push(file);
       continue;
     }
 
-    if (hasAlternateDataStream(relative)) {
+    if (hasAlternateDataStream(rawRelative)) {
       violations.push(file);
       continue;
     }

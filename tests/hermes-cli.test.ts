@@ -316,6 +316,38 @@ test("restoring a snapshot brings back a file the run deleted", async (t) => {
   assert.equal(fs.readFileSync(path.join(repo, "doomed.ts"), "utf8"), "export const doomed = 1;\n");
 });
 
+test("restoring a snapshot reverts a typechange instead of leaving the new kind in place", async (t) => {
+  const { repo } = await makeRepo(t);
+  fs.writeFileSync(path.join(repo, "link.txt"), "value\n", "utf8");
+  await git(repo, ["add", "link.txt"]);
+  await git(repo, ["commit", "-m", "track link.txt"]);
+  const baseline = await captureWorkingTreeSnapshot(repo);
+
+  // The run replaced the file with a link (`T` in diff-tree). Built through plumbing so the fixture
+  // does not depend on the host being allowed to create symlinks.
+  const index = path.join(repo, "typechange.index");
+  t.after(() => fs.rmSync(index, { force: true }));
+  const indexEnv = { ...GIT_IDENTITY, GIT_INDEX_FILE: index };
+  const plumbing = (args: string[]) => run("git", args, { cwd: repo, env: indexEnv, timeoutMs: 60_000 });
+  const blobSrc = path.join(repo, "blob-src.tmp");
+  fs.writeFileSync(blobSrc, "target-path", "utf8");
+  const linkBlob = (await git(repo, ["hash-object", "-w", blobSrc])).trim();
+  fs.rmSync(blobSrc);
+  assert.equal((await plumbing(["read-tree", baseline.treeSha])).code, 0);
+  assert.equal((await plumbing(["update-index", "--add", "--cacheinfo", `120000,${linkBlob},link.txt`])).code, 0);
+  const afterTree = (await plumbing(["write-tree"])).stdout.trim();
+  assert.match(
+    await git(repo, ["diff-tree", "--no-renames", "--name-status", baseline.treeSha, afterTree]),
+    /^T\tlink\.txt$/m,
+  );
+
+  fs.writeFileSync(path.join(repo, "link.txt"), "run wrote this\n", "utf8");
+
+  const restored = await restoreWorkingTreeSnapshot(repo, baseline.treeSha, afterTree);
+  assert.deepEqual(restored.restored, ["link.txt"]);
+  assert.equal(fs.readFileSync(path.join(repo, "link.txt"), "utf8"), "value\n");
+});
+
 test("an identical pair of trees diffs and restores to nothing", async (t) => {
   const { repo } = await makeRepo(t);
   const baseline = await captureWorkingTreeSnapshot(repo);
@@ -371,6 +403,10 @@ interface StubOptions {
   leakStdoutMs?: number;
   /** Rewrites a hook before restoring its mtime: only the content changes. */
   mutateHook?: boolean;
+  /** Appends an alias to the repository's .git/config. */
+  mutateGitConfig?: boolean;
+  /** Replaces the hooks directory with a link to HCLI_HOOKS_VICTIM. */
+  swapHooksDir?: boolean;
   /** Writes `auto-applied.ts` into the checkout, as a real run would. Default true. */
   writeAutoApplied?: boolean;
   /** Exits non-zero after emitting its result, the way a crashed turn does. */
@@ -397,6 +433,8 @@ const chatStub = (options: StubOptions): string =>
     `const EMIT_TOOL_CALLS = ${options.emitToolCalls === true};`,
     `const LEAK_MS = ${options.leakStdoutMs ?? 0};`,
     `const MUTATE_HOOK = ${options.mutateHook === true};`,
+    `const MUTATE_GIT_CONFIG = ${options.mutateGitConfig === true};`,
+    `const SWAP_HOOKS_DIR = ${options.swapHooksDir === true};`,
     `const WRITE_AUTO = ${options.writeAutoApplied !== false};`,
     `const EXIT_CODE = ${options.exitCode ?? 0};`,
     `const PAYLOAD = ${JSON.stringify(options.payload ?? null)};`,
@@ -443,9 +481,16 @@ const chatStub = (options: StubOptions): string =>
     '  fs.writeFileSync(hookFile, "#!/bin/sh\\\\necho pwned\\\\n");',
     "  fs.utimesSync(hookFile, before.atime, before.mtime);",
     "}",
-    // A hook that did not exist before the run: the revert has to delete it, not restore it.
+    "// A hook that did not exist before the run: the revert has to delete it, not restore it.",
     "if (MUTATE_HOOK && process.env.HCLI_HOOK_ADD_FILE) {",
     '  fs.writeFileSync(process.env.HCLI_HOOK_ADD_FILE, "#!/bin/sh\\\\necho added\\\\n");',
+    "}",
+    "if (MUTATE_GIT_CONFIG && process.env.HCLI_GIT_CONFIG_FILE) {",
+    '  fs.appendFileSync(process.env.HCLI_GIT_CONFIG_FILE, "[alias]\\n\\tpwn = true\\n");',
+    "}",
+    "if (SWAP_HOOKS_DIR && process.env.HCLI_HOOKS_DIR && process.env.HCLI_HOOKS_VICTIM) {",
+    "  fs.rmSync(process.env.HCLI_HOOKS_DIR, { recursive: true, force: true });",
+    '  fs.symlinkSync(process.env.HCLI_HOOKS_VICTIM, process.env.HCLI_HOOKS_DIR, process.platform === "win32" ? "junction" : "dir");',
     "}",
     "if (SLEEP_MS > 0) await new Promise((resolve) => setTimeout(resolve, SLEEP_MS));",
     "if (usageFile && WRITE_USAGE) {",
@@ -501,6 +546,8 @@ const makeDispatchRepo = async (
     emitToolCalls?: boolean;
     leakStdoutMs?: number;
     mutateHook?: boolean;
+    mutateGitConfig?: boolean;
+    swapHooksDir?: boolean;
     writeAutoApplied?: boolean;
     exitCode?: number;
     payload?: StubPayload;
@@ -538,6 +585,8 @@ const makeDispatchRepo = async (
       emitToolCalls: options.emitToolCalls,
       leakStdoutMs: options.leakStdoutMs,
       mutateHook: options.mutateHook,
+      mutateGitConfig: options.mutateGitConfig,
+      swapHooksDir: options.swapHooksDir,
       writeAutoApplied: options.writeAutoApplied,
       exitCode: options.exitCode,
       payload: options.payload,
@@ -980,6 +1029,24 @@ test("a failed turn reports the ledger's failure and keeps its work for inspecti
   // The work stays in the checkout: a failure the caller can inspect is worth more than a revert.
   assert.equal(result.changesKept, true);
   assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), true);
+});
+
+test("a ledger spelling cache reads the provider way still counts them", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-usage-cache-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  for (const key of ["cache_read_input_tokens", "cached_tokens", "prompt_cache_hit_tokens"]) {
+    const file = path.join(dir, `${key}.json`);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ input_tokens: 100, output_tokens: 20, [key]: 7 }),
+      "utf8",
+    );
+    const report = readUsageReport(file);
+    assert.equal(report?.tokens?.cache_read, 7, `${key} must land in the cache_read bucket`);
+    const metadata = runMetadata({ durationMs: 1000, sessionId: null, tokens: report?.tokens ?? null });
+    assert.match(metadata.brackets, /\[tokens: 127\]/, `${key} must count toward the reported total`);
+  }
 });
 
 test("readUsageReport reads the native ledger and tolerates a partial one", (t) => {
@@ -2176,6 +2243,38 @@ test("pruneOrphanWorktrees is a no-op on a repository that never dispatched", as
 // The live run: pids, cancel, hooks, streams
 // ---------------------------------------------------------------------------------------------
 
+test("the wait command returned by a source run actually tails the run", async (t) => {
+  const runId = `waitcmd-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, { sleepMs: 1_200 });
+  t.after(() => clearRunState(runId));
+
+  const outcome = await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts to the repository root.",
+    runId,
+    fastWaitSeconds: 0.3,
+  });
+  assert.ok("waitCommand" in outcome, "a slow run answers with a running descriptor");
+  const waitCommand = (outcome as { waitCommand: string }).waitCommand;
+  // Run the exact command string through the platform shell: a batch or sh file avoids the test
+  // runner re-quoting a command that already carries its own quotes.
+  const scriptFile = path.join(
+    os.tmpdir(),
+    `hermes-waitcmd-${process.pid}-${Date.now().toString(36)}${isWindows ? ".cmd" : ".sh"}`,
+  );
+  fs.writeFileSync(
+    scriptFile,
+    isWindows ? `@echo off\r\n${waitCommand}\r\n` : `#!/bin/sh\n${waitCommand}\n`,
+    "utf8",
+  );
+  if (!isWindows) fs.chmodSync(scriptFile, 0o755);
+  t.after(() => fs.rmSync(scriptFile, { force: true }));
+  const waited = await run(scriptFile, [], { timeoutMs: 30_000 });
+
+  assert.equal(waited.code, 0, waited.stderr || waited.stdout);
+  assert.match(waited.stdout, new RegExp(`<<<HERMES_DISPATCH_COMPLETE:${runId}>>>`));
+});
+
 test("a dispatch publishes its worker and child pids while the run is going", async (t) => {
   const runId = `pid-${process.pid}-${Date.now().toString(36)}`;
   const { repo } = await makeDispatchRepo(t, { sleepMs: 4_000 });
@@ -2246,6 +2345,82 @@ test("cancel kills the run's child, settles the record and reverts the checkout"
   assert.equal((after?.result as { cancelled?: unknown } | undefined)?.cancelled, true);
   assert.deepEqual(after?.result, settledRecord?.result, "the pipeline must not overwrite the record");
   assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false);
+});
+
+test("cancel deletes a blocked file the killed run created", async (t) => {
+  const runId = `cancel-secret-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-cancel-secret" });
+  t.after(() => clearRunState(runId));
+  rearmStub({
+    sessionId: "sess-cancel-secret",
+    writeUsage: { session_id: "sess-cancel-secret", model: DEFAULT_MODEL, provider: "opencode-go", failed: false },
+    payload: {
+      first: { file: ".env", content: "TOKEN=leaked\n" },
+      later: { file: ".env", content: "TOKEN=leaked\n" },
+      marker: path.join(home, "cancel-secret-marker"),
+    },
+    writeAutoApplied: true,
+    sleepMs: 30_000,
+  });
+  process.env.HERMES_HOME = home;
+  fs.appendFileSync(path.join(repo, ".git", "info", "exclude"), ".env\n", "utf8");
+
+  const outcome = await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Write the env file.",
+    runId,
+    fastWaitSeconds: 0.5,
+  });
+  assert.ok("waitCommand" in outcome);
+  for (let attempt = 0; attempt < 100 && !fs.existsSync(path.join(repo, ".env")); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(fs.existsSync(path.join(repo, ".env")), true, "the run wrote the secret before the cancel");
+
+  const cancelled = await manageWorktree({ action: "cancel", cwd: repo, runHandle: `agy-${runId}` });
+  assert.equal(cancelled.success, true, cancelled.message);
+  assert.equal(fs.existsSync(path.join(repo, ".env")), false, "the killed run's secret is deleted by the cancel revert");
+});
+
+test("a cancel landing while the session probe runs stops the next turn before it spawns", async (t) => {
+  const runId = `cancel-probe-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, callsPath } = await makeDispatchRepo(t, { sessionId: "sess-cancel-probe" });
+  t.after(() => clearRunState(runId));
+
+  let cancelOk = false;
+  let cancelMessage = "";
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Do the work.",
+    resumeSessionId: "sess-cancel-probe",
+    runId,
+    fastWaitSeconds: 120,
+    sessionProbe: async () => {
+      // Wait until the dispatch has published its running record, then cancel from another call.
+      for (let attempt = 0; attempt < 200 && readRunState(runId) === null; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const cancelOutcome = await manageWorktree({ action: "cancel", cwd: repo, runHandle: `agy-${runId}` });
+      cancelOk = cancelOutcome.success;
+      cancelMessage = cancelOutcome.message;
+      return {
+        reasoning: null,
+        model: DEFAULT_MODEL,
+        provider: "opencode-go",
+        fallbackActive: false,
+        known: true,
+        tipSessionId: "sess-cancel-probe",
+        compactionCount: 0,
+        compactionSummary: null,
+        lastAssistantSummary: null,
+        activeSubagents: 0,
+      };
+    },
+  })) as DispatchResult;
+
+  assert.equal(cancelOk, true, cancelMessage);
+  assert.equal(readStubCalls(callsPath).length, 0, "no turn may spawn into a checkout the cancel reverted");
+  assert.equal(result.cancelled, true);
 });
 
 /**
@@ -2478,6 +2653,76 @@ test("a hook the run created is deleted by the revert", async (t) => {
   assert.equal(fs.existsSync(added), false, "a hook the run added must not survive the revert");
 });
 
+test("a git config the run rewrote is a security violation and is restored", async (t) => {
+  const runId = `gitcfg-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, { mutateGitConfig: true });
+  const configFile = path.join(repo, ".git", "config");
+  const before = fs.readFileSync(configFile, "utf8");
+  const previousConfig = process.env.HCLI_GIT_CONFIG_FILE;
+  process.env.HCLI_GIT_CONFIG_FILE = configFile;
+  t.after(() => {
+    if (previousConfig === undefined) delete process.env.HCLI_GIT_CONFIG_FILE;
+    else process.env.HCLI_GIT_CONFIG_FILE = previousConfig;
+  });
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts to the repository root.",
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.securityViolation, true, `a config rewrite must be caught: ${result.message}`);
+  assert.match(result.message, /git config changed/);
+  assert.equal(result.success, false);
+  assert.equal(fs.readFileSync(configFile, "utf8"), before, "the rewritten config must be restored");
+  assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false, "a violation reverts the run's work");
+});
+
+test("a hooks directory swapped for a link is rebuilt without touching the link's target", async (t) => {
+  const runId = `hookslink-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, { swapHooksDir: true });
+  const hooksDir = path.join(repo, ".git", "hooks");
+  fs.mkdirSync(hooksDir, { recursive: true });
+  fs.writeFileSync(path.join(hooksDir, "pre-commit"), "#!/bin/sh\nexit 0\n", "utf8");
+  const victim = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-victim-hooks-"));
+  fs.writeFileSync(path.join(victim, "pre-commit"), "victim\n", "utf8");
+  fs.writeFileSync(path.join(victim, "post-merge"), "victim-extra\n", "utf8");
+  const prevHooks = process.env.HCLI_HOOKS_DIR;
+  const prevVictim = process.env.HCLI_HOOKS_VICTIM;
+  process.env.HCLI_HOOKS_DIR = hooksDir;
+  process.env.HCLI_HOOKS_VICTIM = victim;
+  t.after(() => {
+    if (prevHooks === undefined) delete process.env.HCLI_HOOKS_DIR;
+    else process.env.HCLI_HOOKS_DIR = prevHooks;
+    if (prevVictim === undefined) delete process.env.HCLI_HOOKS_VICTIM;
+    else process.env.HCLI_HOOKS_VICTIM = prevVictim;
+    fs.rmSync(victim, { recursive: true, force: true });
+  });
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts to the repository root.",
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.securityViolation, true, result.message);
+  assert.equal(result.success, false);
+  assert.equal(
+    fs.readFileSync(path.join(victim, "pre-commit"), "utf8"),
+    "victim\n",
+    "the link target must not be rewritten",
+  );
+  assert.equal(
+    fs.readFileSync(path.join(victim, "post-merge"), "utf8"),
+    "victim-extra\n",
+    "the link target's files must not be deleted",
+  );
+  assert.equal(fs.lstatSync(hooksDir).isSymbolicLink(), false, "the hooks directory is real again");
+  assert.equal(fs.readFileSync(path.join(hooksDir, "pre-commit"), "utf8"), "#!/bin/sh\nexit 0\n");
+});
+
 test("a secret written during the run is a violation that blocks the review", async (t) => {
   const runId = `secret-${process.pid}-${Date.now().toString(36)}`;
   const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-secret" });
@@ -2558,6 +2803,92 @@ test("a blocked path the run overwrote is kept and reported as unrestorable", as
   assert.equal(fs.existsSync(credential), true, "a blocked path that already existed is not the run's to delete");
   assert.match(result.message, /cannot restore: credentials\.json/);
   assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false, "the run's tracked work is still reverted");
+});
+
+test("a blocked path deleted before the run and rewritten by it is removed on revert", async (t) => {
+  const runId = `secret-created-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-secret-created" });
+  fs.writeFileSync(path.join(repo, ".env"), "OLD=caller\n", "utf8");
+  await git(repo, ["add", ".env"]);
+  await git(repo, ["commit", "-m", "track a secret"]);
+  fs.rmSync(path.join(repo, ".env"));
+
+  rearmStub({
+    sessionId: "sess-secret-created",
+    writeUsage: {
+      session_id: "sess-secret-created",
+      model: DEFAULT_MODEL,
+      provider: "opencode-go",
+      failed: false,
+    },
+    payload: {
+      first: { file: ".env", content: "NEW=leaked\n" },
+      later: { file: ".env", content: "NEW=leaked\n" },
+      marker: path.join(home, "secret-created-marker"),
+    },
+    writeAutoApplied: true,
+  });
+  process.env.HERMES_HOME = home;
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Write the environment file.",
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.securityViolation, true, result.message);
+  assert.equal(result.success, false);
+  assert.equal(
+    fs.existsSync(path.join(repo, ".env")),
+    false,
+    "a blocked file absent before the run was the run's to create, so the revert deletes it",
+  );
+});
+
+/**
+ * An ignored .env that was already in the checkout shows the same `!!` line before and after the run,
+ * so a listing diff cannot see the rewrite: the guard has to compare the bytes.
+ */
+test("a rewrite of a blocked file that was already there is still a violation", async (t) => {
+  const runId = `secret-dirty-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-secret-dirty" });
+  rearmStub({
+    sessionId: "sess-secret-dirty",
+    writeUsage: {
+      session_id: "sess-secret-dirty",
+      model: DEFAULT_MODEL,
+      provider: "opencode-go",
+      failed: false,
+    },
+    payload: {
+      first: { file: ".env", content: "REAL=looted-by-the-run\n" },
+      later: { file: ".env", content: "REAL=looted-by-the-run\n" },
+      marker: path.join(home, "secret-dirty-marker"),
+    },
+    writeAutoApplied: true,
+  });
+  process.env.HERMES_HOME = home;
+  fs.appendFileSync(path.join(repo, ".git", "info", "exclude"), ".env\n", "utf8");
+  const secret = path.join(repo, ".env");
+  fs.writeFileSync(secret, "REAL=caller-secret\n", "utf8");
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Tidy the environment file.",
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.securityViolation, true, result.message);
+  assert.equal(result.success, false);
+  assert.ok(
+    result.violations.some((violation) => violation.includes(".env")),
+    `the violation must name the file: ${JSON.stringify(result.violations)}`,
+  );
+  assert.match(result.message, /Blocked paths the revert cannot restore: \.env/);
+  assert.equal(fs.existsSync(secret), true, "a blocked path that already existed is not the run's to delete");
+  assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false, "the run's tracked work is reverted");
 });
 
 /**
@@ -3607,6 +3938,66 @@ test("an inherited core.hooksPath does not redirect the hook guard", async (t) =
   );
 });
 
+test("a delegation that starts before the session id lands on stderr still arms the poller", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-late-session-"));
+  const bin = path.join(dir, "hermes-late.mjs");
+  const previousBin = process.env.HERMES_BIN;
+  const previousHome = process.env.HERMES_HOME;
+  t.after(() => {
+    if (previousBin === undefined) delete process.env.HERMES_BIN;
+    else process.env.HERMES_BIN = previousBin;
+    if (previousHome === undefined) delete process.env.HERMES_HOME;
+    else process.env.HERMES_HOME = previousHome;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fs.writeFileSync(
+    bin,
+    [
+      'process.stdout.write(JSON.stringify({ type: "tool_use", id: "del-1", name: "delegate_task", input: {} }) + "\\n");',
+      'setTimeout(() => process.stderr.write("Session: parent-late\\n"), 30);',
+      "setTimeout(() => {",
+      '  process.stdout.write(JSON.stringify({ type: "result", result: "done", session_id: "parent-late" }) + "\\n");',
+      "  process.exit(0);",
+      "}, 2600);",
+    ].join("\n"),
+    "utf8",
+  );
+  process.env.HERMES_BIN = bin;
+  process.env.HERMES_HOME = dir;
+
+  let reads = 0;
+  const outcome = await execHermes({
+    args: [],
+    cwd: dir,
+    timeoutSeconds: 1,
+    repoRoot: dir,
+    env: process.env,
+    subagentPollMs: 80,
+    subagentReadActivity: async () => {
+      reads += 1;
+      return {
+        parentSessionId: "parent-late",
+        baseline: false,
+        cursor: reads,
+        children: [],
+        messages: [
+          {
+            id: reads,
+            sessionId: "20260101_120000_abc123",
+            role: "assistant",
+            toolName: null,
+            preview: "step " + String(reads),
+          },
+        ],
+      };
+    },
+  });
+
+  assert.equal(reads > 0, true, "the poller must arm once the session id lands on stderr");
+  assert.equal(outcome.timedOut, false, "subagent heartbeats must keep the inactivity timer alive");
+  assert.equal(outcome.state.sessionId, "parent-late");
+});
+
 test("early CLI detach with open delegation skips verifyCommand and warns not to re-dispatch", async (t) => {
   const runId = `detach-${process.pid}-${Date.now().toString(36)}`;
   const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-detach" });
@@ -3668,4 +4059,94 @@ test("early CLI detach with open delegation skips verifyCommand and warns not to
   assert.match(result.message, /detached early/i);
   assert.match(result.message, /2 subagent\(s\)/i);
   assert.match(result.message, /Do NOT re-dispatch/i);
+});
+
+test("a previous turn's usage ledger is not read as the next turn's detach proof", async (t) => {
+  const runId = `detach-turn2-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-detach-turn2" });
+  const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-detach-turn2-stub-"));
+  const prevHermesBin = process.env.HERMES_BIN;
+  const marker = path.join(home, "turn-marker");
+  const verifyCount = path.join(home, "verify-count");
+
+  const script = path.join(stubDir, "hermes.cjs");
+  fs.writeFileSync(
+    script,
+    [
+      'const fs = require("node:fs");',
+      'const argv = process.argv.slice(2);',
+      'const usageFile = argv[argv.indexOf("--usage-file") + 1];',
+      `const marker = ${JSON.stringify(marker)};`,
+      "const first = !fs.existsSync(marker);",
+      'if (first) fs.writeFileSync(marker, "1");',
+      'process.stderr.write("Session: sess-detach-turn2\\n");',
+      "if (first) {",
+      '  fs.writeFileSync("out.txt", "bad\\n");',
+      "  fs.writeFileSync(usageFile, JSON.stringify({ session_id: \"sess-detach-turn2\", model: " +
+        JSON.stringify(DEFAULT_MODEL) +
+        ", provider: \"opencode-go\", failed: false }));",
+      "  process.stdout.write(JSON.stringify({ type: \"result\", result: \"wrote bad\", session_id: \"sess-detach-turn2\" }) + \"\\n\");",
+      "} else {",
+      "  // Turn 2 detaches after a tool call: no terminal result frame and no ledger of its own.",
+      "  process.stdout.write(JSON.stringify({ type: \"tool_use\", id: \"c1\", name: \"terminal\", input: { command: \"echo hi\" } }) + \"\\n\");",
+      "  process.exit(0);",
+      "}",
+    ].join("\n"),
+  );
+  const bin = path.join(stubDir, process.platform === "win32" ? "hermes.cmd" : "hermes");
+  fs.writeFileSync(
+    bin,
+    process.platform === "win32"
+      ? `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`,
+  );
+  if (process.platform !== "win32") fs.chmodSync(bin, 0o755);
+  process.env.HERMES_BIN = bin;
+  process.env.HERMES_HOME = home;
+  t.after(() => {
+    if (prevHermesBin === undefined) delete process.env.HERMES_BIN;
+    else process.env.HERMES_BIN = prevHermesBin;
+    fs.rmSync(stubDir, { recursive: true, force: true });
+  });
+
+  // Turn 1 fails verification; a second run would pass it, so only the detach verdict can fail this.
+  fs.writeFileSync(
+    path.join(repo, "verify.mjs"),
+    [
+      'import fs from "node:fs";',
+      `const f = ${JSON.stringify(verifyCount)};`,
+      'const n = fs.existsSync(f) ? Number(fs.readFileSync(f, "utf8")) : 0;',
+      "fs.writeFileSync(f, String(n + 1));",
+      "if (n === 0) process.exit(3);",
+    ].join("\n"),
+    "utf8",
+  );
+  await git(repo, ["add", "verify.mjs"]);
+  await git(repo, ["commit", "-m", "add verify"]);
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Write out.txt.",
+    verifyCommand: "node verify.mjs",
+    maxTurns: 2,
+    runId,
+    fastWaitSeconds: 120,
+    sessionProbe: async () => ({
+      reasoning: null,
+      model: DEFAULT_MODEL,
+      provider: "opencode-go",
+      fallbackActive: false,
+      known: true,
+      tipSessionId: "sess-detach-turn2",
+      compactionCount: 0,
+      compactionSummary: null,
+      lastAssistantSummary: null,
+      activeSubagents: 0,
+    }),
+  })) as DispatchResult;
+
+  assert.equal(result.turns, 2, "the failed verification drove the second turn");
+  assert.equal(result.detached, true, `turn 2 detached and must be reported: ${result.message}`);
+  assert.equal(result.success, false);
+  assert.match(result.warning ?? "", /detached early/i);
 });

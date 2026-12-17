@@ -444,3 +444,14 @@ test("a colon is only an alternate-data-stream hazard on Windows", () => {
   // Windows forbids ':' in a filename, so it can only be an ADS or drive-relative escape there.
   assert.equal(verdict.valid, process.platform !== "win32");
 });
+
+test("trailing spaces and dots in path segments are stripped on Windows", () => {
+  const probes = [".env ", ".env  ", ".env.", ".ENV ", "sub/.env ", ".ssh /id_rsa", "sub/credentials.json "];
+  const verdict = validateModifiedFiles(probes, repo);
+  if (process.platform === "win32") {
+    assert.equal(verdict.valid, false);
+    assert.deepEqual(verdict.violations, probes);
+  } else {
+    assert.equal(verdict.valid, true);
+  }
+});

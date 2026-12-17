@@ -27,6 +27,8 @@ export interface RunState {
   baselineTreeSha?: string;
   initialTreeSha?: string;
   conversationId?: string;
+  /** Blocked paths on disk before the run, fingerprinted so a cancel can tell created from caller-owned. */
+  blockedBefore?: Record<string, string>;
   /** Legacy only: records written while dispatches ran in `.worktrees/agy-*` checkouts. */
   worktreePath?: string;
   branch?: string;
@@ -147,6 +149,11 @@ export const readRunState = (runId: string): RunState | null => {
       "conversationId",
     ] as const) {
       if (parsed[field] !== undefined && typeof parsed[field] !== "string") return null;
+    }
+    if (parsed.blockedBefore !== undefined) {
+      const map = parsed.blockedBefore;
+      if (!map || typeof map !== "object" || Array.isArray(map)) return null;
+      if (Object.values(map).some((value) => typeof value !== "string")) return null;
     }
     return parsed as RunState;
   } catch {
@@ -357,8 +364,9 @@ const readLockSnapshot = async (): Promise<LockSnapshot | null> => {
  */
 const snapshotIsAbandoned = (snapshot: LockSnapshot): boolean => {
   const pid = Number.parseInt(snapshot.raw.trim(), 10);
-  if (Number.isFinite(pid) && pid > 0) return !isPidAlive(pid);
-  // A lock whose owner has not written its pid yet is only old, never abandoned.
+  if (Number.isFinite(pid) && pid > 0 && !isPidAlive(pid)) return true;
+  // A recycled pid answers for a holder that is long gone, and the protected section is a read plus
+  // one rename, so age decides the rest: a lock this old is abandoned whichever process it names.
   return Date.now() - snapshot.mtimeMs > LOCK_STALE_MS;
 };
 

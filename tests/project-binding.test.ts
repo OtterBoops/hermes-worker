@@ -8,6 +8,7 @@ import { isWindows, run } from "../src/exec.js";
 import {
   fileUriToPath,
   isAncestor,
+  loadAntigravityProjects,
   normalizeForCompare,
   resolveAntigravityProject,
 } from "../src/project-binding.js";
@@ -18,6 +19,37 @@ test("decodes Antigravity workspace URIs into filesystem paths", () => {
   assert.equal(fileUriToPath("file:///d%3A/Code/OtterBoops/agylity"), "D:\\Code\\OtterBoops\\agylity");
   assert.equal(fileUriToPath("file:///d%3A/Code/Otterooni/ottr.space"), "D:\\Code\\Otterooni\\ottr.space");
   assert.equal(fileUriToPath("file:///C%3A/Users/Otter"), "C:\\Users\\Otter");
+});
+
+test("a malformed workspace resource does not hide every other workspace", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-ag-projects-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(dir, "broken.json"),
+    JSON.stringify({
+      id: "broken",
+      name: "broken",
+      projectResources: { resources: [null, 7, { gitFolder: null }] },
+    }),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(dir, "good.json"),
+    JSON.stringify({
+      id: "good",
+      name: "good",
+      projectResources: {
+        resources: [{ gitFolder: { folderUri: "file:///d%3A/Code/OtterBoops/hermes-worker" } }],
+      },
+    }),
+    "utf8",
+  );
+
+  const projects = loadAntigravityProjects(dir);
+  const good = projects.find((project) => project.id === "good");
+  assert.ok(good, "the valid workspace must still load");
+  assert.deepEqual(good?.folders, ["D:\\Code\\OtterBoops\\hermes-worker"]);
+  assert.deepEqual(projects.find((project) => project.id === "broken")?.folders, []);
 });
 
 /** A machine without the project row is a fixture absence, not a resolver failure. */

@@ -361,6 +361,36 @@ test("a lock left by a dead holder is reaped instead of blocking the map", async
   assert.equal(fs.existsSync(lockPath), false, "the reaped lock is released again");
 });
 
+/**
+ * A crashed holder's pid can be recycled by an unrelated live process, so an old lock whose pid still
+ * answers must still be reaped: age bounds a section that is only a read plus one rename.
+ */
+test("an aged lock whose pid was recycled is reaped instead of stalling every write", async (t) => {
+  const conversationId = uniqueId("conv-recycled-lock");
+  const repoRoot = path.join(os.tmpdir(), "hermes-conv-recycled-lock");
+  const lockPath = path.join(RUN_STATE_DIR, CONVERSATION_LOCK_FILE);
+  fs.mkdirSync(RUN_STATE_DIR, { recursive: true });
+  t.after(async () => {
+    await clearConversationSession(conversationId);
+    fs.rmSync(lockPath, { force: true });
+  });
+
+  fs.writeFileSync(lockPath, String(process.pid), "utf8");
+  const aged = new Date(Date.now() - 10 * 60 * 1000);
+  fs.utimesSync(lockPath, aged, aged);
+
+  const started = Date.now();
+  await writeConversationSession(conversationRecord(conversationId, repoRoot, { sessionId: "sess-after-age" }));
+  const elapsed = Date.now() - started;
+
+  assert.ok(elapsed < 1_500, `an aged lock must not cost the full wait (took ${elapsed}ms)`);
+  assert.equal(
+    (await readConversationSession(conversationId, repoRoot))?.sessionId,
+    "sess-after-age",
+  );
+  assert.equal(fs.existsSync(lockPath), false, "the reaped lock is released again");
+});
+
 test("releaseConversationLock removes the lock only for the exact owner that judged it", async (t) => {
   const lockPath = path.join(RUN_STATE_DIR, CONVERSATION_LOCK_FILE);
   fs.mkdirSync(RUN_STATE_DIR, { recursive: true });

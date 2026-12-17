@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",
+    "cross-spawn": "7.0.6",
     "zod": "^3.24.2"
   },
   "devDependencies": {

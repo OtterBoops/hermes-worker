@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import crossSpawn from "cross-spawn";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -10,6 +10,7 @@ import {
   BLOCKED_DIRECTORY_SEGMENTS,
   BLOCKED_PATH_PATTERNS,
   injectWorkerBoundary,
+  normalizeGuardrailPath,
   scanPromptForSecrets,
   validateModifiedFiles,
 } from "./guardrails.js";
@@ -77,6 +78,19 @@ export const DEFAULT_MODEL = "deepseek-v4.1-flash";
 export const DEFAULT_REASONING = "high";
 export const DEFAULT_TIMEOUT_SECONDS = 900;
 export const DEFAULT_FAST_WAIT_SECONDS = 1;
+
+/**
+ * The wait CLI sits beside this module: `wait.js` in a build, `wait.ts` under `pnpm run dev`. The
+ * tsx loader URL is resolved from here, so the command works from the caller's cwd rather than
+ * needing the worker's dependencies on their path.
+ */
+const waitCommandFor = (runId: string): string => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const built = path.join(dir, "wait.js");
+  if (fs.existsSync(built)) return `node "${built}" "${runId}"`;
+  const source = path.join(dir, "wait.ts");
+  return `node --import "${import.meta.resolve("tsx")}" "${source}" "${runId}"`;
+};
 
 export interface ToolEvent {
   type: string;
@@ -828,7 +842,7 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
     };
 
     const command = hermesCommand();
-    const child = spawn(command.file, [...command.prefixArgs, ...args], {
+    const child = crossSpawn(command.file, [...command.prefixArgs, ...args], {
       cwd,
       windowsHide: true,
       env,
@@ -890,13 +904,15 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
      * check is the post-run attribution, and this only ever ends a run early when it wins the race.
      */
     const abortOnFallback = (): void => {
-      if (abortedFallback || turnOneSeen || probeInFlight || !state.sessionId || fallbackProbes >= 3) return;
+      if (abortedFallback || turnOneSeen || probeInFlight || settled || !state.sessionId || fallbackProbes >= 3) return;
       fallbackProbes += 1;
       probeInFlight = true;
       const sessionId = state.sessionId;
       void readSessionAfterRun(sessionId, repoRoot)
         .then((session) => {
-          if (abortedFallback || !session.fallbackActive) return;
+          // A probe that resolves after the run settled has nothing left to abort: the pid it holds
+          // may already belong to another process.
+          if (settled || abortedFallback || !session.fallbackActive) return;
           abortedFallback = true;
           killProcessTree(child.pid);
         })
@@ -912,6 +928,9 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
       // The stream's own id wins: a compaction can advance the row past the one printed at start.
       if (!state.sessionId) state.sessionId = sessionId;
       onSessionId?.(state.sessionId);
+      // A delegation frame can arrive before the id on stderr, which left the poller unarmed: arm it
+      // now that the parent is known, or a silent delegate window is killed as a wedged process.
+      subagents.setActive(state.delegations.size > 0);
       abortOnFallback();
     };
 
@@ -1157,7 +1176,12 @@ export const readUsageReport = (usageFile: string | null | undefined): UsageRepo
   const tokens = {
     input: usageNumber(record, "input_tokens") || usageNumber(record, "input"),
     output: usageNumber(record, "output_tokens") || usageNumber(record, "output"),
-    cache_read: usageNumber(record, "cache_read_tokens") || usageNumber(record, "cache_read"),
+    cache_read:
+      usageNumber(record, "cache_read_tokens") ||
+      usageNumber(record, "cache_read") ||
+      usageNumber(record, "cache_read_input_tokens") ||
+      usageNumber(record, "cached_tokens") ||
+      usageNumber(record, "prompt_cache_hit_tokens"),
     // Reasoning is billed inside output, so it is reported beside it and never added to the total.
     reasoning: usageNumber(record, "reasoning_tokens") || usageNumber(record, "reasoning"),
     // Cache writes are billed as input; the Anthropic spelling is what a provider-side report uses.
@@ -1207,11 +1231,22 @@ type HooksSnapshot = Map<string, HookFile>;
 /**
  * mtime alone misses a rewrite inside one tick and a rewrite that puts the mtime back, and this
  * guard has to fail closed: the bytes are part of the key alongside the stat a hook cannot fake.
- * The same read keeps the bytes, because the revert has nothing else to restore from.
+ * A link is recorded by its target and never read through: restoring bytes through a link the run
+ * planted would write them wherever it points.
  */
 const readHookFile = (absolute: string): HookFile => {
   try {
-    const stat = fs.statSync(absolute);
+    const stat = fs.lstatSync(absolute);
+    if (stat.isSymbolicLink()) {
+      let target = "unreadable";
+      try {
+        target = fs.readlinkSync(absolute);
+      } catch {
+        // The link is still a change whatever it names.
+      }
+      return { signature: `link:${target}`, content: null, mode: 0o777 };
+    }
+    if (!stat.isFile()) return { signature: `other:${stat.mode}`, content: null, mode: stat.mode & 0o777 };
     const content = fs.readFileSync(absolute);
     return {
       signature: `${stat.mtimeMs}:${stat.size}:${createHash("sha1").update(content).digest("hex")}`,
@@ -1237,7 +1272,14 @@ const snapshotHooks = (hooksDir: string): HooksSnapshot => {
     for (const entry of entries) {
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
       const absolute = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(absolute);
+      } catch {
+        continue;
+      }
+      // A linked entry is recorded as itself, never descended into or read through.
+      if (!stat.isSymbolicLink() && stat.isDirectory()) {
         walk(absolute, relative, depth + 1);
         continue;
       }
@@ -1278,21 +1320,102 @@ const restoreHooks = (hooksDir: string, before: HooksSnapshot, after: HooksSnaps
 
   for (const [relative, entry] of before) {
     if (after.get(relative)?.signature === entry.signature) continue;
-    if (entry.content === null) {
-      failures.push(`${relative} (no baseline bytes were readable)`);
-      continue;
-    }
-    const target = path.join(hooksDir, relative);
-    try {
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, entry.content);
-      fs.chmodSync(target, entry.mode);
-    } catch (error) {
-      failures.push(`${relative} (${errorMessage(error)})`);
-    }
+    const failure = restoreFile(prepareHookTarget(hooksDir, relative), entry, relative);
+    if (failure) failures.push(failure);
   }
 
   return failures;
+};
+
+/** Resolves a hook entry path inside a verified hooks dir, clearing any link in a parent component. */
+const prepareHookTarget = (hooksDir: string, relative: string): string => {
+  const segments = relative.split("/").filter(Boolean);
+  let current = hooksDir;
+  for (const segment of segments.slice(0, -1)) {
+    current = path.join(current, segment);
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.lstatSync(current);
+    } catch {
+      stat = null;
+    }
+    if (stat && (stat.isSymbolicLink() || !stat.isDirectory())) {
+      fs.rmSync(current, { force: true, recursive: true });
+      stat = null;
+    }
+    if (stat === null) fs.mkdirSync(current, { recursive: true });
+  }
+  return path.join(current, segments[segments.length - 1] ?? "");
+};
+
+/**
+ * Rebuilds a hooks directory the run replaced. Walking the replacement would follow the run's link,
+ * so the directory is removed by lstat (a link goes, its target stays) and the baseline is written
+ * into a freshly created real directory.
+ */
+const restoreHooksRoot = (
+  hooksDir: string,
+  before: HooksSnapshot,
+  existed: boolean,
+): string[] => {
+  if (!existed) {
+    try {
+      fs.rmSync(hooksDir, { force: true, recursive: true });
+      return [];
+    } catch (error) {
+      return [`hooks directory (${errorMessage(error)})`];
+    }
+  }
+  const failures: string[] = [];
+  try {
+    fs.rmSync(hooksDir, { force: true, recursive: true });
+    fs.mkdirSync(hooksDir, { recursive: true });
+  } catch (error) {
+    return [`hooks directory (${errorMessage(error)})`];
+  }
+  for (const [relative, entry] of before) {
+    const failure = restoreFile(prepareHookTarget(hooksDir, relative), entry, relative);
+    if (failure) failures.push(failure);
+  }
+  return failures;
+};
+
+/** Writes the baseline bytes back; a path with no readable baseline cannot be restored. */
+const restoreFile = (target: string, entry: HookFile, label: string): string | null => {
+  if (entry.content === null) return `${label} (no baseline bytes were readable)`;
+  try {
+    let existing: fs.Stats | null = null;
+    try {
+      existing = fs.lstatSync(target);
+    } catch {
+      existing = null;
+    }
+    // A link or directory sitting at the target is removed by lstat before the bytes are written.
+    if (existing && !existing.isFile()) fs.rmSync(target, { force: true, recursive: true });
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, entry.content);
+    fs.chmodSync(target, entry.mode);
+    return null;
+  } catch (error) {
+    return `${label} (${errorMessage(error)})`;
+  }
+};
+
+/** What a guarded path is right now: a link is named as a link so a swap cannot pass for a rename. */
+const pathIdentity = (target: string): string | null => {
+  try {
+    const stat = fs.lstatSync(target);
+    const kind = stat.isSymbolicLink() ? "link" : stat.isDirectory() ? "dir" : "file";
+    let real = target;
+    try {
+      real = fs.realpathSync(target);
+    } catch {
+      real = target;
+    }
+    return `${kind}:${real}`;
+  } catch {
+    return null;
+  }
 };
 
 /** The hooks dir a linked worktree shares with its repository, before any sandbox overrides it. */
@@ -1309,8 +1432,8 @@ const withoutGitConfigEnv = (base: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   return env;
 };
 
-export const resolveHooksDir = async (repoRoot: string): Promise<string | null> => {
-  const result = await runGit(repoRoot, ["rev-parse", "--git-path", "hooks"], {
+const gitPath = async (repoRoot: string, name: string): Promise<string | null> => {
+  const result = await runGit(repoRoot, ["rev-parse", "--git-path", name], {
     env: withoutGitConfigEnv(process.env),
   });
   if (!result.ok) return null;
@@ -1319,18 +1442,24 @@ export const resolveHooksDir = async (repoRoot: string): Promise<string | null> 
   return path.isAbsolute(raw) ? raw : path.resolve(repoRoot, raw);
 };
 
+export const resolveHooksDir = (repoRoot: string): Promise<string | null> => gitPath(repoRoot, "hooks");
+
+/** The repository's own config: a value written there (alias, fsmonitor, hooksPath) runs on the caller's next git command. */
+export const resolveGitConfigPath = (repoRoot: string): Promise<string | null> => gitPath(repoRoot, "config");
+
 /** The one blocked-path rule: the violation scan and the revert that follows it must agree. */
 const isBlockedRelativePath = (posix: string): boolean => {
-  const segments = posix.split("/").filter(Boolean);
+  const normalized = normalizeGuardrailPath(posix);
+  const segments = normalized.split("/").filter(Boolean);
   // An ignored directory is listed as the directory alone, so every segment of it is a directory.
-  const directories = posix.endsWith("/") ? segments : segments.slice(0, -1);
+  const directories = normalized.endsWith("/") ? segments : segments.slice(0, -1);
   // The same precedence validateModifiedFiles uses: a blocked directory wins over the exemption.
   if (BLOCKED_DIRECTORY_SEGMENTS.some((pattern) => directories.some((directory) => pattern.test(directory)))) {
     return true;
   }
   // Basename, like validateModifiedFiles: a nested `docs/.env.example` is the same template.
-  if (ENV_TEMPLATE.test(path.posix.basename(posix))) return false;
-  return BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(posix));
+  if (ENV_TEMPLATE.test(path.posix.basename(normalized))) return false;
+  return BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(normalized));
 };
 
 /**
@@ -1383,6 +1512,110 @@ const splitBlockedChanges = (
     if (isInsidePath(repoRoot, absolute)) created.push(absolute);
   }
   return { created, unrestorable };
+};
+
+/**
+ * Content digest of a path, recursing into a directory: a blocked file that was already there keeps
+ * the same status line when the run rewrites or deletes it, and an ignored secret dir hides what the
+ * run wrote inside it, so the listing cannot be the evidence. A path that is not there is null.
+ */
+const pathFingerprint = (absolute: string): string | null => {
+  let top: fs.Stats;
+  try {
+    top = fs.lstatSync(absolute);
+  } catch {
+    return null;
+  }
+  const digest = createHash("sha1");
+  const visit = (target: string, stat: fs.Stats): void => {
+    if (stat.isSymbolicLink()) {
+      digest.update("link:");
+      try {
+        digest.update(fs.readlinkSync(target));
+      } catch {
+        digest.update("unreadable");
+      }
+      digest.update("\0");
+      return;
+    }
+    if (stat.isDirectory()) {
+      digest.update(`dir:${stat.mode}\0`);
+      let names: string[] = [];
+      try {
+        names = fs.readdirSync(target).sort();
+      } catch {
+        // An unreadable directory has no listing to compare, which is already a difference.
+      }
+      for (const name of names) {
+        const child = path.join(target, name);
+        let childStat: fs.Stats;
+        try {
+          childStat = fs.lstatSync(child);
+        } catch {
+          digest.update(`gone:${name}\0`);
+          continue;
+        }
+        digest.update(`name:${name}\0`);
+        visit(child, childStat);
+      }
+      return;
+    }
+    digest.update(`file:${stat.mode}:${stat.size}:`);
+    try {
+      digest.update(fs.readFileSync(target));
+    } catch {
+      digest.update("unreadable");
+    }
+    digest.update("\0");
+  };
+  visit(absolute, top);
+  return digest.digest("hex");
+};
+
+const fingerprintBlockedPaths = (repoRoot: string, paths: Iterable<string>): Map<string, string> => {
+  const fingerprints = new Map<string, string>();
+  for (const posix of paths) {
+    if (!isBlockedRelativePath(posix)) continue;
+    const absolute = path.resolve(repoRoot, posix);
+    if (!isInsidePath(repoRoot, absolute)) continue;
+    const fingerprint = pathFingerprint(absolute);
+    if (fingerprint !== null) fingerprints.set(posix, fingerprint);
+  }
+  return fingerprints;
+};
+
+/**
+ * Removes blocked paths the run created: its pre-run fingerprint map tells a path that was absent
+ * then (the run's to delete) from one the caller already had (bytes in no snapshot, so reported).
+ */
+const sweepCreatedBlockedPaths = async (
+  repoRoot: string,
+  blockedBefore: Record<string, string> | undefined,
+): Promise<{ deleted: string[]; unrestorable: string[] }> => {
+  const deleted: string[] = [];
+  const unrestorable: string[] = [];
+  if (!blockedBefore) return { deleted, unrestorable };
+  const listed = statusPaths(await statusEntries(repoRoot));
+  const candidates = new Set([...Object.keys(blockedBefore), ...listed]);
+  for (const posix of candidates) {
+    if (!isBlockedRelativePath(posix)) continue;
+    const absolute = path.resolve(repoRoot, posix);
+    if (!isInsidePath(repoRoot, absolute)) continue;
+    const now = pathFingerprint(absolute);
+    const before = blockedBefore[posix];
+    if (before === undefined) {
+      if (now === null) continue;
+      try {
+        await fsp.rm(absolute, { recursive: true, force: true });
+        deleted.push(posix);
+      } catch {
+        unrestorable.push(posix);
+      }
+      continue;
+    }
+    if (now !== before) unrestorable.push(posix);
+  }
+  return { deleted, unrestorable };
 };
 
 /**
@@ -1536,7 +1769,8 @@ export const restoreWorkingTreeSnapshot = async (
     return { restored: [], deleted: [] };
   }
   const added = await gitDiffNames(repoRoot, ["--diff-filter=A"], baselineTreeSha, afterTreeSha);
-  const changed = await gitDiffNames(repoRoot, ["--diff-filter=MD"], baselineTreeSha, afterTreeSha);
+  // T is a kind change (file <-> link): nothing in MD names it, and the revert would drop it.
+  const changed = await gitDiffNames(repoRoot, ["--diff-filter=MDT"], baselineTreeSha, afterTreeSha);
 
   const deleted: string[] = [];
   // Deepest first: a file created inside a directory the baseline holds as a file would otherwise
@@ -1817,6 +2051,9 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
   // the real hooks dir afterwards catches anything a hook wrote despite it.
   const hooksDir = await resolveHooksDir(repoRoot);
   const hooksBefore = hooksDir ? snapshotHooks(hooksDir) : null;
+  const hooksRootBefore = hooksDir ? pathIdentity(hooksDir) : null;
+  const gitConfigPath = await resolveGitConfigPath(repoRoot);
+  const gitConfigBefore = gitConfigPath ? readHookFile(gitConfigPath) : null;
   const emptyHooksDir = path.join(os.tmpdir(), "hermes-worker-empty-hooks", runId);
   const usageFile = path.join(os.tmpdir(), `hermes-usage-${runId}.json`);
   const promptFile = path.join(os.tmpdir(), `hermes-prompt-${runId}.txt`);
@@ -1829,6 +2066,12 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
   const baselineTreeSha = baseline.treeSha;
   // Ignored entries are invisible to a diff, so the guard compares listings instead of trees.
   const statusBefore = new Set(await statusEntries(repoRoot));
+  // A blocked path that was already in the checkout may show the same status line afterwards, so its
+  // bytes are fingerprinted before the run and compared once it ends.
+  const blockedBefore = fingerprintBlockedPaths(
+    repoRoot,
+    new Set([...posixPaths(baseline.skipped), ...statusPaths(statusBefore)]),
+  );
 
   // Turn 2+ of one conversation continues the session the last turn left behind, and the delta
   // prompt is built from the tree that turn ended on.
@@ -1943,6 +2186,12 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         }
 
         await fsp.writeFile(promptFile, promptText, "utf8");
+        // Each turn writes its own ledger: one left from the previous turn would be read as this
+        // turn's attribution and as proof it finished rather than detached.
+        await fsp.rm(usageFile, { force: true }).catch(() => undefined);
+        // The session probe above awaited the store: a cancel that arrived during it has already
+        // reverted the checkout, so the turn must not spawn into it.
+        if (isRunCancelled(runId)) return cancelled();
         const args = buildChatArgs({
           promptFile,
           repoRoot,
@@ -2069,34 +2318,71 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       // are part of what the revert has to undo whatever stopped it.
       const statusAfter = await statusEntries(repoRoot);
       const writtenDuringRun = statusAfter.filter((entry) => !statusBefore.has(entry));
-      // A blocked path is absent from both trees, so "was it there already" comes from the baseline
-      // snapshot's skipped list and the status listing taken before the run.
-      const existedBefore = new Set([...posixPaths(baseline.skipped), ...statusPaths(statusBefore)]);
+      // A blocked path is absent from both trees: only a file that was actually on disk before the
+      // run is the caller's. A tracked blocked path deleted in the worktree beforehand is therefore
+      // not "existing", so a copy the run writes is deleted by the revert instead of kept.
+      const existedBefore = new Set(blockedBefore.keys());
+      // A blocked path the run rewrote or deleted kept its old listing line (or lost it): the byte
+      // comparison is the only evidence, so a difference is reported as a written path by name.
+      const listedAsWritten = new Set(statusPaths(writtenDuringRun));
+      for (const [posix, before] of blockedBefore) {
+        if (listedAsWritten.has(posix)) continue;
+        if (pathFingerprint(path.resolve(repoRoot, posix)) !== before) writtenDuringRun.push(` M ${posix}`);
+      }
       const blocked = splitBlockedChanges(repoRoot, writtenDuringRun, existedBefore);
       const unrestorable = blocked.unrestorable.length > 0
         ? ` Blocked paths the revert cannot restore: ${blocked.unrestorable.join(", ")}.`
         : "";
 
+      const adminViolations: string[] = [];
+      const adminUnrestored: string[] = [];
+      let hooksChanged = false;
       if (hooksDir && hooksBefore) {
-        // One read of the directory: the same listing decides the violation and what to put back.
-        const hooksAfter = snapshotHooks(hooksDir);
-        const touched = changedHooks(hooksBefore, hooksAfter);
-        if (touched.length > 0) {
-          result.securityViolation = true;
-          result.success = false;
-          result.violations = touched.map((hook) => `git hook changed: ${hook}`);
-          // Restored by hand: `.git` is in neither snapshot, so the tree restore cannot reach it.
-          const unrestored = restoreHooks(hooksDir, hooksBefore, hooksAfter);
-          const reverted = await revertRun(blocked.created);
-          // The checkout no longer holds this session's work, so the binding must go with it.
-          await forgetConversation();
-          result.message =
-            `Security violation: git hooks changed during the run (${touched.join(", ")}) — changes reverted` +
-            `${reverted}.` +
-            (unrestored.length > 0 ? ` Hooks that could not be restored: ${unrestored.join(", ")}.` : "") +
-            unrestorable;
-          return result;
+        if (pathIdentity(hooksDir) !== hooksRootBefore) {
+          // The hooks dir was replaced (or created): walking it now would follow the run's link.
+          hooksChanged = true;
+          adminViolations.push("git hook changed: hooks directory");
+          adminUnrestored.push(...restoreHooksRoot(hooksDir, hooksBefore, hooksRootBefore !== null));
+        } else {
+          // One read of the directory: the same listing decides the violation and what to put back.
+          const hooksAfter = snapshotHooks(hooksDir);
+          const touched = changedHooks(hooksBefore, hooksAfter);
+          if (touched.length > 0) {
+            hooksChanged = true;
+            adminViolations.push(...touched.map((hook) => `git hook changed: ${hook}`));
+            // Restored by hand: `.git` is in neither snapshot, so the tree restore cannot reach it.
+            adminUnrestored.push(...restoreHooks(hooksDir, hooksBefore, hooksAfter));
+          }
         }
+      }
+      let configChanged = false;
+      if (gitConfigPath && gitConfigBefore) {
+        const configAfter = readHookFile(gitConfigPath);
+        if (configAfter.signature !== gitConfigBefore.signature) {
+          configChanged = true;
+          adminViolations.push("git config changed");
+          const failure = restoreFile(gitConfigPath, gitConfigBefore, "config");
+          if (failure) adminUnrestored.push(failure);
+        }
+      }
+      if (adminViolations.length > 0) {
+        result.securityViolation = true;
+        result.success = false;
+        result.violations = adminViolations;
+        const reverted = await revertRun(blocked.created);
+        // The checkout no longer holds this session's work, so the binding must go with it.
+        await forgetConversation();
+        const changed = [
+          hooksChanged ? "git hooks changed during the run" : "",
+          configChanged ? "git config changed during the run" : "",
+        ]
+          .filter(Boolean)
+          .join(" and ");
+        result.message =
+          `Security violation: ${changed} — changes reverted${reverted}.` +
+          (adminUnrestored.length > 0 ? ` Files that could not be restored: ${adminUnrestored.join(", ")}.` : "") +
+          unrestorable;
+        return result;
       }
 
       result.modifiedFiles = await gitDiffNames(repoRoot, [], baselineTreeSha, afterTreeSha);
@@ -2297,6 +2583,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
     baselineTreeSha,
     initialTreeSha,
     conversationId: conversationId ?? undefined,
+    blockedBefore: Object.fromEntries(blockedBefore),
     startedAt,
     workerPid: process.pid,
     childPid: live.childPid ?? undefined,
@@ -2310,6 +2597,9 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
    */
   const publishChildPid = (pid: number | null): Promise<void> => {
     live.childPid = pid;
+    // A cancel can land between the pipeline's pre-spawn check and this callback: the record is
+    // already terminal, so the child that just started must not run against a reverted checkout.
+    if (pid !== null && isRunCancelled(runId)) killProcessTree(pid);
     stateQueue = stateQueue.then(async () => {
       const current = readRunState(runId);
       if (!current) return;
@@ -2359,7 +2649,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
     return raced.value;
   }
 
-  const waitJs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "wait.js");
+  const waitScript = waitCommandFor(runId);
   return {
     status: "running",
     success: true,
@@ -2370,7 +2660,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
     repoRoot,
     runHandle,
     baselineTreeSha,
-    waitCommand: `node "${waitJs}" "${runId}"`,
+    waitCommand: waitScript,
     message:
       `Hermes is still running after ${fastWaitSeconds}s. Execute waitCommand as a background ` +
       "command to receive a completion callback when the run finishes.",
@@ -2505,9 +2795,13 @@ export const manageWorktree = async (options: {
     const afterTreeSha = recordedAfterTree(activeRun) ?? (await captureWorkingTreeSnapshot(repoRoot)).treeSha;
 
     let reverted: string[];
+    let blockedUnrestorable: string[] = [];
     try {
       const restored = await restoreWorkingTreeSnapshot(repoRoot, baselineTreeSha, afterTreeSha);
       reverted = [...restored.deleted, ...restored.restored];
+      const swept = await sweepCreatedBlockedPaths(repoRoot, activeRun?.blockedBefore);
+      reverted.push(...swept.deleted);
+      blockedUnrestorable = swept.unrestorable;
     } catch (error) {
       return {
         success: false,
@@ -2526,13 +2820,18 @@ export const manageWorktree = async (options: {
     const killed = options.action === "cancel" && killedChildren > 0
       ? ` Killed ${killedChildren} child process tree(s).`
       : "";
+    const blockedNote = blockedUnrestorable.length > 0
+      ? ` Blocked paths the revert could not restore: ${blockedUnrestorable.join(", ")}.`
+      : "";
     return {
       success: true,
       reverted,
       message:
         (reverted.length === 0
           ? `${verb} run '${runId}'; ${repoRoot} already matched the tree the run started from.`
-          : `${verb} run '${runId}': reverted ${reverted.length} file(s) in ${repoRoot}.`) + killed,
+          : `${verb} run '${runId}': reverted ${reverted.length} file(s) in ${repoRoot}.`) +
+        killed +
+        blockedNote,
     };
   }
 

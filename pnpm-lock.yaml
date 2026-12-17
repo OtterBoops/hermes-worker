@@ -11,6 +11,9 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: ^1.27.1
         version: 1.32.2(zod@3.25.76)
+      cross-spawn:
+        specifier: 7.0.6
+        version: 7.0.6
       zod:
         specifier: ^3.24.2
         version: 3.25.76
