@@ -2243,6 +2243,38 @@ test("pruneOrphanWorktrees is a no-op on a repository that never dispatched", as
 // The live run: pids, cancel, hooks, streams
 // ---------------------------------------------------------------------------------------------
 
+test("the wait command returned by a source run actually tails the run", async (t) => {
+  const runId = `waitcmd-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, { sleepMs: 1_200 });
+  t.after(() => clearRunState(runId));
+
+  const outcome = await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts to the repository root.",
+    runId,
+    fastWaitSeconds: 0.3,
+  });
+  assert.ok("waitCommand" in outcome, "a slow run answers with a running descriptor");
+  const waitCommand = (outcome as { waitCommand: string }).waitCommand;
+  // Run the exact command string through the platform shell: a batch or sh file avoids the test
+  // runner re-quoting a command that already carries its own quotes.
+  const scriptFile = path.join(
+    os.tmpdir(),
+    `hermes-waitcmd-${process.pid}-${Date.now().toString(36)}${isWindows ? ".cmd" : ".sh"}`,
+  );
+  fs.writeFileSync(
+    scriptFile,
+    isWindows ? `@echo off\r\n${waitCommand}\r\n` : `#!/bin/sh\n${waitCommand}\n`,
+    "utf8",
+  );
+  if (!isWindows) fs.chmodSync(scriptFile, 0o755);
+  t.after(() => fs.rmSync(scriptFile, { force: true }));
+  const waited = await run(scriptFile, [], { timeoutMs: 30_000 });
+
+  assert.equal(waited.code, 0, waited.stderr || waited.stdout);
+  assert.match(waited.stdout, new RegExp(`<<<HERMES_DISPATCH_COMPLETE:${runId}>>>`));
+});
+
 test("a dispatch publishes its worker and child pids while the run is going", async (t) => {
   const runId = `pid-${process.pid}-${Date.now().toString(36)}`;
   const { repo } = await makeDispatchRepo(t, { sleepMs: 4_000 });

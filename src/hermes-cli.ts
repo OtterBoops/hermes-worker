@@ -78,6 +78,19 @@ export const DEFAULT_REASONING = "high";
 export const DEFAULT_TIMEOUT_SECONDS = 900;
 export const DEFAULT_FAST_WAIT_SECONDS = 1;
 
+/**
+ * The wait CLI sits beside this module: `wait.js` in a build, `wait.ts` under `pnpm run dev`. The
+ * tsx loader URL is resolved from here, so the command works from the caller's cwd rather than
+ * needing the worker's dependencies on their path.
+ */
+const waitCommandFor = (runId: string): string => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const built = path.join(dir, "wait.js");
+  if (fs.existsSync(built)) return `node "${built}" "${runId}"`;
+  const source = path.join(dir, "wait.ts");
+  return `node --import "${import.meta.resolve("tsx")}" "${source}" "${runId}"`;
+};
+
 export interface ToolEvent {
   type: string;
   name?: string;
@@ -2632,7 +2645,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
     return raced.value;
   }
 
-  const waitJs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "wait.js");
+  const waitScript = waitCommandFor(runId);
   return {
     status: "running",
     success: true,
@@ -2643,7 +2656,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
     repoRoot,
     runHandle,
     baselineTreeSha,
-    waitCommand: `node "${waitJs}" "${runId}"`,
+    waitCommand: waitScript,
     message:
       `Hermes is still running after ${fastWaitSeconds}s. Execute waitCommand as a background ` +
       "command to receive a completion callback when the run finishes.",
