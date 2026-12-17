@@ -416,7 +416,7 @@ def op_salvage(request):
                     patched["matched_entry"] = result["rebind_to"]
                 kept.append(patched)
 
-        if not kept and dropped:
+        if not kept and dropped and not unresolvable:
             wa.discard_pending("memory", record_id)
             outcomes.append({
                 "id": rec.get("id"),
@@ -433,7 +433,7 @@ def op_salvage(request):
                 "id": rec.get("id"),
                 "outcome": "unchanged",
                 "kept": 0,
-                "dropped": 0,
+                "dropped": len(dropped),
                 "unresolvable_ops": unresolvable,
                 "message": "no approvable operation; the record was left in place",
             })

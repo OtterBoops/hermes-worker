@@ -238,6 +238,39 @@ test("salvage strips redundant ops, re-pins the rest and prunes empty records", 
   assert.equal(rewritten.payload.operations[1].matched_entry, BETA);
 });
 
+test("salvage keeps a record whose only conflicts sit beside a redundant op", async (t) => {
+  const sandbox = await makeSandbox(t);
+  sandbox.write("mix00001", {
+    action: "batch",
+    target: "memory",
+    operations: [
+      {
+        action: "remove",
+        old_text: "Zeta topic",
+        matched_entry: "Zeta topic: already gone from memory.",
+      },
+      {
+        action: "remove",
+        old_text: "Beta topic",
+        matched_entry: "Beta topic: stale copy of this entry.",
+      },
+    ],
+  });
+
+  const salvage = (await managePendingWrites({ action: "salvage", id: "mix00001" })) as {
+    outcomes: SalvageOutcome[];
+  };
+  const outcome = salvage.outcomes[0];
+  assert.equal(outcome.outcome, "unchanged", "a conflict must not be dropped with the redundant op");
+  assert.equal(outcome.dropped, 1);
+  assert.equal(outcome.unresolvable_ops.length, 1, "the conflicting op is still reported");
+  assert.equal(
+    fs.existsSync(path.join(sandbox.home, "pending", "memory", "mix00001.json")),
+    true,
+    "the record stays in the queue for review",
+  );
+});
+
 test("an approved record lands in memory, a rejected one is dropped", async (t) => {
   const sandbox = await makeSandbox(t);
   seedRecords(sandbox);
