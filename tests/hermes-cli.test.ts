@@ -2697,6 +2697,47 @@ test("a blocked path the run overwrote is kept and reported as unrestorable", as
   assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false, "the run's tracked work is still reverted");
 });
 
+test("a blocked path deleted before the run and rewritten by it is removed on revert", async (t) => {
+  const runId = `secret-created-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-secret-created" });
+  fs.writeFileSync(path.join(repo, ".env"), "OLD=caller\n", "utf8");
+  await git(repo, ["add", ".env"]);
+  await git(repo, ["commit", "-m", "track a secret"]);
+  fs.rmSync(path.join(repo, ".env"));
+
+  rearmStub({
+    sessionId: "sess-secret-created",
+    writeUsage: {
+      session_id: "sess-secret-created",
+      model: DEFAULT_MODEL,
+      provider: "opencode-go",
+      failed: false,
+    },
+    payload: {
+      first: { file: ".env", content: "NEW=leaked\n" },
+      later: { file: ".env", content: "NEW=leaked\n" },
+      marker: path.join(home, "secret-created-marker"),
+    },
+    writeAutoApplied: true,
+  });
+  process.env.HERMES_HOME = home;
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Write the environment file.",
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.securityViolation, true, result.message);
+  assert.equal(result.success, false);
+  assert.equal(
+    fs.existsSync(path.join(repo, ".env")),
+    false,
+    "a blocked file absent before the run was the run's to create, so the revert deletes it",
+  );
+});
+
 /**
  * An ignored .env that was already in the checkout shows the same `!!` line before and after the run,
  * so a listing diff cannot see the rewrite: the guard has to compare the bytes.

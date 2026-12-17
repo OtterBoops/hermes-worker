@@ -1500,18 +1500,17 @@ const splitBlockedChanges = (
 /**
  * Content digest of a path, recursing into a directory: a blocked file that was already there keeps
  * the same status line when the run rewrites or deletes it, and an ignored secret dir hides what the
- * run wrote inside it, so the listing cannot be the evidence.
+ * run wrote inside it, so the listing cannot be the evidence. A path that is not there is null.
  */
-const pathFingerprint = (absolute: string): string => {
+const pathFingerprint = (absolute: string): string | null => {
+  let top: fs.Stats;
+  try {
+    top = fs.lstatSync(absolute);
+  } catch {
+    return null;
+  }
   const digest = createHash("sha1");
-  const visit = (target: string): void => {
-    let stat: fs.Stats;
-    try {
-      stat = fs.lstatSync(target);
-    } catch {
-      digest.update("missing\0");
-      return;
-    }
+  const visit = (target: string, stat: fs.Stats): void => {
     if (stat.isSymbolicLink()) {
       digest.update("link:");
       try {
@@ -1531,8 +1530,16 @@ const pathFingerprint = (absolute: string): string => {
         // An unreadable directory has no listing to compare, which is already a difference.
       }
       for (const name of names) {
+        const child = path.join(target, name);
+        let childStat: fs.Stats;
+        try {
+          childStat = fs.lstatSync(child);
+        } catch {
+          digest.update(`gone:${name}\0`);
+          continue;
+        }
         digest.update(`name:${name}\0`);
-        visit(path.join(target, name));
+        visit(child, childStat);
       }
       return;
     }
@@ -1544,7 +1551,7 @@ const pathFingerprint = (absolute: string): string => {
     }
     digest.update("\0");
   };
-  visit(absolute);
+  visit(absolute, top);
   return digest.digest("hex");
 };
 
@@ -1554,7 +1561,8 @@ const fingerprintBlockedPaths = (repoRoot: string, paths: Iterable<string>): Map
     if (!isBlockedRelativePath(posix)) continue;
     const absolute = path.resolve(repoRoot, posix);
     if (!isInsidePath(repoRoot, absolute)) continue;
-    fingerprints.set(posix, pathFingerprint(absolute));
+    const fingerprint = pathFingerprint(absolute);
+    if (fingerprint !== null) fingerprints.set(posix, fingerprint);
   }
   return fingerprints;
 };
@@ -2256,9 +2264,10 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       // are part of what the revert has to undo whatever stopped it.
       const statusAfter = await statusEntries(repoRoot);
       const writtenDuringRun = statusAfter.filter((entry) => !statusBefore.has(entry));
-      // A blocked path is absent from both trees, so "was it there already" comes from the baseline
-      // snapshot's skipped list and the status listing taken before the run.
-      const existedBefore = new Set([...posixPaths(baseline.skipped), ...statusPaths(statusBefore)]);
+      // A blocked path is absent from both trees: only a file that was actually on disk before the
+      // run is the caller's. A tracked blocked path deleted in the worktree beforehand is therefore
+      // not "existing", so a copy the run writes is deleted by the revert instead of kept.
+      const existedBefore = new Set(blockedBefore.keys());
       // A blocked path the run rewrote or deleted kept its old listing line (or lost it): the byte
       // comparison is the only evidence, so a difference is reported as a written path by name.
       const listedAsWritten = new Set(statusPaths(writtenDuringRun));
