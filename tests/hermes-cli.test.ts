@@ -1022,6 +1022,24 @@ test("a failed turn reports the ledger's failure and keeps its work for inspecti
   assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), true);
 });
 
+test("a ledger spelling cache reads the provider way still counts them", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-usage-cache-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  for (const key of ["cache_read_input_tokens", "cached_tokens", "prompt_cache_hit_tokens"]) {
+    const file = path.join(dir, `${key}.json`);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ input_tokens: 100, output_tokens: 20, [key]: 7 }),
+      "utf8",
+    );
+    const report = readUsageReport(file);
+    assert.equal(report?.tokens?.cache_read, 7, `${key} must land in the cache_read bucket`);
+    const metadata = runMetadata({ durationMs: 1000, sessionId: null, tokens: report?.tokens ?? null });
+    assert.match(metadata.brackets, /\[tokens: 127\]/, `${key} must count toward the reported total`);
+  }
+});
+
 test("readUsageReport reads the native ledger and tolerates a partial one", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-usage-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

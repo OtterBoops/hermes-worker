@@ -1157,7 +1157,12 @@ export const readUsageReport = (usageFile: string | null | undefined): UsageRepo
   const tokens = {
     input: usageNumber(record, "input_tokens") || usageNumber(record, "input"),
     output: usageNumber(record, "output_tokens") || usageNumber(record, "output"),
-    cache_read: usageNumber(record, "cache_read_tokens") || usageNumber(record, "cache_read"),
+    cache_read:
+      usageNumber(record, "cache_read_tokens") ||
+      usageNumber(record, "cache_read") ||
+      usageNumber(record, "cache_read_input_tokens") ||
+      usageNumber(record, "cached_tokens") ||
+      usageNumber(record, "prompt_cache_hit_tokens"),
     // Reasoning is billed inside output, so it is reported beside it and never added to the total.
     reasoning: usageNumber(record, "reasoning_tokens") || usageNumber(record, "reasoning"),
     // Cache writes are billed as input; the Anthropic spelling is what a provider-side report uses.
