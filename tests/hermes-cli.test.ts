@@ -2315,6 +2315,41 @@ test("cancel kills the run's child, settles the record and reverts the checkout"
   assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false);
 });
 
+test("cancel deletes a blocked file the killed run created", async (t) => {
+  const runId = `cancel-secret-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-cancel-secret" });
+  t.after(() => clearRunState(runId));
+  rearmStub({
+    sessionId: "sess-cancel-secret",
+    writeUsage: { session_id: "sess-cancel-secret", model: DEFAULT_MODEL, provider: "opencode-go", failed: false },
+    payload: {
+      first: { file: ".env", content: "TOKEN=leaked\n" },
+      later: { file: ".env", content: "TOKEN=leaked\n" },
+      marker: path.join(home, "cancel-secret-marker"),
+    },
+    writeAutoApplied: true,
+    sleepMs: 30_000,
+  });
+  process.env.HERMES_HOME = home;
+  fs.appendFileSync(path.join(repo, ".git", "info", "exclude"), ".env\n", "utf8");
+
+  const outcome = await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Write the env file.",
+    runId,
+    fastWaitSeconds: 0.5,
+  });
+  assert.ok("waitCommand" in outcome);
+  for (let attempt = 0; attempt < 100 && !fs.existsSync(path.join(repo, ".env")); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(fs.existsSync(path.join(repo, ".env")), true, "the run wrote the secret before the cancel");
+
+  const cancelled = await manageWorktree({ action: "cancel", cwd: repo, runHandle: `agy-${runId}` });
+  assert.equal(cancelled.success, true, cancelled.message);
+  assert.equal(fs.existsSync(path.join(repo, ".env")), false, "the killed run's secret is deleted by the cancel revert");
+});
+
 /**
  * The verification command is a child of this process too, and it holds the checkout for minutes. If
  * it is not published as the run's child, a cancel kills the Hermes turn's pid instead — a process

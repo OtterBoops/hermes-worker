@@ -1568,6 +1568,40 @@ const fingerprintBlockedPaths = (repoRoot: string, paths: Iterable<string>): Map
 };
 
 /**
+ * Removes blocked paths the run created: its pre-run fingerprint map tells a path that was absent
+ * then (the run's to delete) from one the caller already had (bytes in no snapshot, so reported).
+ */
+const sweepCreatedBlockedPaths = async (
+  repoRoot: string,
+  blockedBefore: Record<string, string> | undefined,
+): Promise<{ deleted: string[]; unrestorable: string[] }> => {
+  const deleted: string[] = [];
+  const unrestorable: string[] = [];
+  if (!blockedBefore) return { deleted, unrestorable };
+  const listed = statusPaths(await statusEntries(repoRoot));
+  const candidates = new Set([...Object.keys(blockedBefore), ...listed]);
+  for (const posix of candidates) {
+    if (!isBlockedRelativePath(posix)) continue;
+    const absolute = path.resolve(repoRoot, posix);
+    if (!isInsidePath(repoRoot, absolute)) continue;
+    const now = pathFingerprint(absolute);
+    const before = blockedBefore[posix];
+    if (before === undefined) {
+      if (now === null) continue;
+      try {
+        await fsp.rm(absolute, { recursive: true, force: true });
+        deleted.push(posix);
+      } catch {
+        unrestorable.push(posix);
+      }
+      continue;
+    }
+    if (now !== before) unrestorable.push(posix);
+  }
+  return { deleted, unrestorable };
+};
+
+/**
  * Files a baseline port never carries into the worktree: `.worktrees` would nest the bridge's own
  * checkouts, and `node_modules` is regenerable bulk that only slows the copy down.
  */
@@ -2529,6 +2563,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
     baselineTreeSha,
     initialTreeSha,
     conversationId: conversationId ?? undefined,
+    blockedBefore: Object.fromEntries(blockedBefore),
     startedAt,
     workerPid: process.pid,
     childPid: live.childPid ?? undefined,
@@ -2737,9 +2772,13 @@ export const manageWorktree = async (options: {
     const afterTreeSha = recordedAfterTree(activeRun) ?? (await captureWorkingTreeSnapshot(repoRoot)).treeSha;
 
     let reverted: string[];
+    let blockedUnrestorable: string[] = [];
     try {
       const restored = await restoreWorkingTreeSnapshot(repoRoot, baselineTreeSha, afterTreeSha);
       reverted = [...restored.deleted, ...restored.restored];
+      const swept = await sweepCreatedBlockedPaths(repoRoot, activeRun?.blockedBefore);
+      reverted.push(...swept.deleted);
+      blockedUnrestorable = swept.unrestorable;
     } catch (error) {
       return {
         success: false,
@@ -2758,13 +2797,18 @@ export const manageWorktree = async (options: {
     const killed = options.action === "cancel" && killedChildren > 0
       ? ` Killed ${killedChildren} child process tree(s).`
       : "";
+    const blockedNote = blockedUnrestorable.length > 0
+      ? ` Blocked paths the revert could not restore: ${blockedUnrestorable.join(", ")}.`
+      : "";
     return {
       success: true,
       reverted,
       message:
         (reverted.length === 0
           ? `${verb} run '${runId}'; ${repoRoot} already matched the tree the run started from.`
-          : `${verb} run '${runId}': reverted ${reverted.length} file(s) in ${repoRoot}.`) + killed,
+          : `${verb} run '${runId}': reverted ${reverted.length} file(s) in ${repoRoot}.`) +
+        killed +
+        blockedNote,
     };
   }
 

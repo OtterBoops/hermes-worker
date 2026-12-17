@@ -27,6 +27,8 @@ export interface RunState {
   baselineTreeSha?: string;
   initialTreeSha?: string;
   conversationId?: string;
+  /** Blocked paths on disk before the run, fingerprinted so a cancel can tell created from caller-owned. */
+  blockedBefore?: Record<string, string>;
   /** Legacy only: records written while dispatches ran in `.worktrees/agy-*` checkouts. */
   worktreePath?: string;
   branch?: string;
@@ -147,6 +149,11 @@ export const readRunState = (runId: string): RunState | null => {
       "conversationId",
     ] as const) {
       if (parsed[field] !== undefined && typeof parsed[field] !== "string") return null;
+    }
+    if (parsed.blockedBefore !== undefined) {
+      const map = parsed.blockedBefore;
+      if (!map || typeof map !== "object" || Array.isArray(map)) return null;
+      if (Object.values(map).some((value) => typeof value !== "string")) return null;
     }
     return parsed as RunState;
   } catch {
