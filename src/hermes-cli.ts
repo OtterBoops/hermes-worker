@@ -903,13 +903,15 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
      * check is the post-run attribution, and this only ever ends a run early when it wins the race.
      */
     const abortOnFallback = (): void => {
-      if (abortedFallback || turnOneSeen || probeInFlight || !state.sessionId || fallbackProbes >= 3) return;
+      if (abortedFallback || turnOneSeen || probeInFlight || settled || !state.sessionId || fallbackProbes >= 3) return;
       fallbackProbes += 1;
       probeInFlight = true;
       const sessionId = state.sessionId;
       void readSessionAfterRun(sessionId, repoRoot)
         .then((session) => {
-          if (abortedFallback || !session.fallbackActive) return;
+          // A probe that resolves after the run settled has nothing left to abort: the pid it holds
+          // may already belong to another process.
+          if (settled || abortedFallback || !session.fallbackActive) return;
           abortedFallback = true;
           killProcessTree(child.pid);
         })
