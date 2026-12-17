@@ -92,8 +92,7 @@ const readJson = (file: string): unknown => {
   }
 };
 
-export const loadAntigravityProjects = (): AntigravityProject[] => {
-  const dir = antigravityConfigDir();
+export const loadAntigravityProjects = (dir: string = antigravityConfigDir()): AntigravityProject[] => {
   if (!fs.existsSync(dir)) return [];
   const projects: AntigravityProject[] = [];
 
@@ -105,6 +104,7 @@ export const loadAntigravityProjects = (): AntigravityProject[] => {
     const resources = (record.projectResources as { resources?: unknown[] } | undefined)?.resources;
     const folders: string[] = [];
     for (const resource of Array.isArray(resources) ? resources : []) {
+      if (!resource || typeof resource !== "object") continue;
       const item = resource as Record<string, unknown>;
       const gitFolder = item.gitFolder as { folderUri?: string } | undefined;
       const uri = gitFolder?.folderUri ?? (item.folderUri as string | undefined);
