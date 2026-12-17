@@ -12,7 +12,7 @@ import {
   runStatePath,
   writeRunState,
 } from "../src/run-registry.js";
-import { renderTelemetryTable, readTokens, type Telemetry } from "../src/wait.js";
+import { recheckAbandoned, renderTelemetryTable, readTokens, type Telemetry } from "../src/wait.js";
 import {
   NOISY_RESULT_TOOLS,
   createStreamFormatter,
@@ -359,4 +359,43 @@ test("the wait CLI renders the table, emits its sentinel and consumes the state"
   assert.equal(lines.some((line) => line.startsWith("- Run ID:")), false, "the legacy bullets are gone");
   assert.ok(output.stdout.includes(formatDispatchSentinel(runId)), "the sentinel must name the run");
   assert.equal(readRunState(runId), null, "the callback consumes the state file");
+});
+
+test("a stale running snapshot is re-read before a run is declared abandoned", () => {
+  const runId = "test-stale-abandoned";
+  const stale = {
+    status: "running" as const,
+    runId,
+    sessionName: "s",
+    startedAt: Date.now(),
+    workerPid: 2_147_483_647,
+  };
+  const completed = {
+    ...stale,
+    status: "completed" as const,
+    result: { success: true, message: "done" },
+  };
+
+  let reads = 0;
+  const settled = recheckAbandoned(runId, stale, (id) => {
+    reads += 1;
+    assert.equal(id, runId);
+    return completed;
+  });
+  assert.equal(reads, 1, "the abandoned snapshot must trigger one re-read");
+  assert.deepEqual(settled.completed, completed);
+  assert.equal(settled.abandoned, null, "a completed fresh record must not be reported as abandoned");
+
+  const stillDead = recheckAbandoned(runId, stale, () => stale);
+  assert.equal(stillDead.completed, null);
+  assert.equal(stillDead.abandoned, stale, "a fresh record with a dead worker stays abandoned");
+
+  let liveReads = 0;
+  const live = recheckAbandoned(runId, { ...stale, workerPid: process.pid }, () => {
+    liveReads += 1;
+    return null;
+  });
+  assert.equal(liveReads, 0, "a snapshot that is not abandoned does not re-read");
+  assert.equal(live.completed, null);
+  assert.equal(live.abandoned, null);
 });

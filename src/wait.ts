@@ -450,6 +450,24 @@ const finish = async (runId: string, state: RunState): Promise<void> => {
   process.exitCode = telemetry.status === "SUCCESS" ? 0 : 1;
 };
 
+/**
+ * A stale running snapshot must not hide a completed record published after it was read: re-read
+ * before declaring the worker dead, and settle normally when the fresh record has completed.
+ */
+export const recheckAbandoned = (
+  runId: string,
+  snapshot: RunState,
+  read: (runId: string) => RunState | null = readRunState,
+): { completed: RunState | null; abandoned: RunState | null } => {
+  if (!isRunAbandoned(snapshot)) return { completed: null, abandoned: null };
+  const fresh = read(runId);
+  if (fresh?.status === "completed") return { completed: fresh, abandoned: null };
+  if (!fresh) return { completed: null, abandoned: snapshot };
+  return isRunAbandoned(fresh)
+    ? { completed: null, abandoned: fresh }
+    : { completed: null, abandoned: null };
+};
+
 /** Callback half of a dispatch: tail the run live, then report it behind a sentinel. */
 const main = async (): Promise<void> => {
   const runId = process.argv[2] ?? "";
@@ -496,13 +514,19 @@ const main = async (): Promise<void> => {
 
     // A dead worker is an immediate verdict: waiting out the deadline for a process that can never
     // publish a result hangs the caller for two hours on a run that is already over.
-    if (state && isRunAbandoned(state)) {
+    const verdict = state ? recheckAbandoned(runId, state) : { completed: null, abandoned: null };
+    if (verdict.completed) {
       tail.close();
-      await emitTelemetry(buildTelemetry(runId, state));
+      await finish(runId, verdict.completed);
+      return;
+    }
+    if (verdict.abandoned) {
+      tail.close();
+      await emitTelemetry(buildTelemetry(runId, verdict.abandoned));
       process.stdout.write(`${formatFailedSentinel(runId)}\n`);
       // The record still names the worktree holding the work, so it is deliberately not cleared.
       process.stderr.write(
-        `wait: run '${runId}' was abandoned by dead worker pid ${state.workerPid}; check the worktree and the run log.\n`,
+        `wait: run '${runId}' was abandoned by dead worker pid ${verdict.abandoned.workerPid}; check the worktree and the run log.\n`,
       );
       process.exitCode = 1;
       return;
