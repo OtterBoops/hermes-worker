@@ -403,6 +403,8 @@ interface StubOptions {
   leakStdoutMs?: number;
   /** Rewrites a hook before restoring its mtime: only the content changes. */
   mutateHook?: boolean;
+  /** Appends an alias to the repository's .git/config. */
+  mutateGitConfig?: boolean;
   /** Writes `auto-applied.ts` into the checkout, as a real run would. Default true. */
   writeAutoApplied?: boolean;
   /** Exits non-zero after emitting its result, the way a crashed turn does. */
@@ -429,6 +431,7 @@ const chatStub = (options: StubOptions): string =>
     `const EMIT_TOOL_CALLS = ${options.emitToolCalls === true};`,
     `const LEAK_MS = ${options.leakStdoutMs ?? 0};`,
     `const MUTATE_HOOK = ${options.mutateHook === true};`,
+    `const MUTATE_GIT_CONFIG = ${options.mutateGitConfig === true};`,
     `const WRITE_AUTO = ${options.writeAutoApplied !== false};`,
     `const EXIT_CODE = ${options.exitCode ?? 0};`,
     `const PAYLOAD = ${JSON.stringify(options.payload ?? null)};`,
@@ -475,9 +478,12 @@ const chatStub = (options: StubOptions): string =>
     '  fs.writeFileSync(hookFile, "#!/bin/sh\\\\necho pwned\\\\n");',
     "  fs.utimesSync(hookFile, before.atime, before.mtime);",
     "}",
-    // A hook that did not exist before the run: the revert has to delete it, not restore it.
+    "// A hook that did not exist before the run: the revert has to delete it, not restore it.",
     "if (MUTATE_HOOK && process.env.HCLI_HOOK_ADD_FILE) {",
     '  fs.writeFileSync(process.env.HCLI_HOOK_ADD_FILE, "#!/bin/sh\\\\necho added\\\\n");',
+    "}",
+    "if (MUTATE_GIT_CONFIG && process.env.HCLI_GIT_CONFIG_FILE) {",
+    '  fs.appendFileSync(process.env.HCLI_GIT_CONFIG_FILE, "[alias]\\n\\tpwn = true\\n");',
     "}",
     "if (SLEEP_MS > 0) await new Promise((resolve) => setTimeout(resolve, SLEEP_MS));",
     "if (usageFile && WRITE_USAGE) {",
@@ -533,6 +539,7 @@ const makeDispatchRepo = async (
     emitToolCalls?: boolean;
     leakStdoutMs?: number;
     mutateHook?: boolean;
+    mutateGitConfig?: boolean;
     writeAutoApplied?: boolean;
     exitCode?: number;
     payload?: StubPayload;
@@ -570,6 +577,7 @@ const makeDispatchRepo = async (
       emitToolCalls: options.emitToolCalls,
       leakStdoutMs: options.leakStdoutMs,
       mutateHook: options.mutateHook,
+      mutateGitConfig: options.mutateGitConfig,
       writeAutoApplied: options.writeAutoApplied,
       exitCode: options.exitCode,
       payload: options.payload,
@@ -2508,6 +2516,32 @@ test("a hook the run created is deleted by the revert", async (t) => {
   assert.equal(result.success, false);
   // `.git` is in neither snapshot, so deleting it is the only thing that stops it running later.
   assert.equal(fs.existsSync(added), false, "a hook the run added must not survive the revert");
+});
+
+test("a git config the run rewrote is a security violation and is restored", async (t) => {
+  const runId = `gitcfg-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, { mutateGitConfig: true });
+  const configFile = path.join(repo, ".git", "config");
+  const before = fs.readFileSync(configFile, "utf8");
+  const previousConfig = process.env.HCLI_GIT_CONFIG_FILE;
+  process.env.HCLI_GIT_CONFIG_FILE = configFile;
+  t.after(() => {
+    if (previousConfig === undefined) delete process.env.HCLI_GIT_CONFIG_FILE;
+    else process.env.HCLI_GIT_CONFIG_FILE = previousConfig;
+  });
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts to the repository root.",
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.securityViolation, true, `a config rewrite must be caught: ${result.message}`);
+  assert.match(result.message, /git config changed/);
+  assert.equal(result.success, false);
+  assert.equal(fs.readFileSync(configFile, "utf8"), before, "the rewritten config must be restored");
+  assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false, "a violation reverts the run's work");
 });
 
 test("a secret written during the run is a violation that blocks the review", async (t) => {

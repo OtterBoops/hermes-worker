@@ -1278,21 +1278,24 @@ const restoreHooks = (hooksDir: string, before: HooksSnapshot, after: HooksSnaps
 
   for (const [relative, entry] of before) {
     if (after.get(relative)?.signature === entry.signature) continue;
-    if (entry.content === null) {
-      failures.push(`${relative} (no baseline bytes were readable)`);
-      continue;
-    }
-    const target = path.join(hooksDir, relative);
-    try {
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, entry.content);
-      fs.chmodSync(target, entry.mode);
-    } catch (error) {
-      failures.push(`${relative} (${errorMessage(error)})`);
-    }
+    const failure = restoreFile(path.join(hooksDir, relative), entry, relative);
+    if (failure) failures.push(failure);
   }
 
   return failures;
+};
+
+/** Writes the baseline bytes back; a path with no readable baseline cannot be restored. */
+const restoreFile = (target: string, entry: HookFile, label: string): string | null => {
+  if (entry.content === null) return `${label} (no baseline bytes were readable)`;
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, entry.content);
+    fs.chmodSync(target, entry.mode);
+    return null;
+  } catch (error) {
+    return `${label} (${errorMessage(error)})`;
+  }
 };
 
 /** The hooks dir a linked worktree shares with its repository, before any sandbox overrides it. */
@@ -1309,8 +1312,8 @@ const withoutGitConfigEnv = (base: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   return env;
 };
 
-export const resolveHooksDir = async (repoRoot: string): Promise<string | null> => {
-  const result = await runGit(repoRoot, ["rev-parse", "--git-path", "hooks"], {
+const gitPath = async (repoRoot: string, name: string): Promise<string | null> => {
+  const result = await runGit(repoRoot, ["rev-parse", "--git-path", name], {
     env: withoutGitConfigEnv(process.env),
   });
   if (!result.ok) return null;
@@ -1318,6 +1321,11 @@ export const resolveHooksDir = async (repoRoot: string): Promise<string | null> 
   if (!raw) return null;
   return path.isAbsolute(raw) ? raw : path.resolve(repoRoot, raw);
 };
+
+export const resolveHooksDir = (repoRoot: string): Promise<string | null> => gitPath(repoRoot, "hooks");
+
+/** The repository's own config: a value written there (alias, fsmonitor, hooksPath) runs on the caller's next git command. */
+export const resolveGitConfigPath = (repoRoot: string): Promise<string | null> => gitPath(repoRoot, "config");
 
 /** The one blocked-path rule: the violation scan and the revert that follows it must agree. */
 const isBlockedRelativePath = (posix: string): boolean => {
@@ -1880,6 +1888,8 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
   // the real hooks dir afterwards catches anything a hook wrote despite it.
   const hooksDir = await resolveHooksDir(repoRoot);
   const hooksBefore = hooksDir ? snapshotHooks(hooksDir) : null;
+  const gitConfigPath = await resolveGitConfigPath(repoRoot);
+  const gitConfigBefore = gitConfigPath ? readHookFile(gitConfigPath) : null;
   const emptyHooksDir = path.join(os.tmpdir(), "hermes-worker-empty-hooks", runId);
   const usageFile = path.join(os.tmpdir(), `hermes-usage-${runId}.json`);
   const promptFile = path.join(os.tmpdir(), `hermes-prompt-${runId}.txt`);
@@ -2156,26 +2166,48 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         ? ` Blocked paths the revert cannot restore: ${blocked.unrestorable.join(", ")}.`
         : "";
 
+      const adminViolations: string[] = [];
+      const adminUnrestored: string[] = [];
+      let hooksChanged = false;
       if (hooksDir && hooksBefore) {
         // One read of the directory: the same listing decides the violation and what to put back.
         const hooksAfter = snapshotHooks(hooksDir);
         const touched = changedHooks(hooksBefore, hooksAfter);
         if (touched.length > 0) {
-          result.securityViolation = true;
-          result.success = false;
-          result.violations = touched.map((hook) => `git hook changed: ${hook}`);
+          hooksChanged = true;
+          adminViolations.push(...touched.map((hook) => `git hook changed: ${hook}`));
           // Restored by hand: `.git` is in neither snapshot, so the tree restore cannot reach it.
-          const unrestored = restoreHooks(hooksDir, hooksBefore, hooksAfter);
-          const reverted = await revertRun(blocked.created);
-          // The checkout no longer holds this session's work, so the binding must go with it.
-          await forgetConversation();
-          result.message =
-            `Security violation: git hooks changed during the run (${touched.join(", ")}) — changes reverted` +
-            `${reverted}.` +
-            (unrestored.length > 0 ? ` Hooks that could not be restored: ${unrestored.join(", ")}.` : "") +
-            unrestorable;
-          return result;
+          adminUnrestored.push(...restoreHooks(hooksDir, hooksBefore, hooksAfter));
         }
+      }
+      let configChanged = false;
+      if (gitConfigPath && gitConfigBefore) {
+        const configAfter = readHookFile(gitConfigPath);
+        if (configAfter.signature !== gitConfigBefore.signature) {
+          configChanged = true;
+          adminViolations.push("git config changed");
+          const failure = restoreFile(gitConfigPath, gitConfigBefore, "config");
+          if (failure) adminUnrestored.push(failure);
+        }
+      }
+      if (adminViolations.length > 0) {
+        result.securityViolation = true;
+        result.success = false;
+        result.violations = adminViolations;
+        const reverted = await revertRun(blocked.created);
+        // The checkout no longer holds this session's work, so the binding must go with it.
+        await forgetConversation();
+        const changed = [
+          hooksChanged ? "git hooks changed during the run" : "",
+          configChanged ? "git config changed during the run" : "",
+        ]
+          .filter(Boolean)
+          .join(" and ");
+        result.message =
+          `Security violation: ${changed} — changes reverted${reverted}.` +
+          (adminUnrestored.length > 0 ? ` Files that could not be restored: ${adminUnrestored.join(", ")}.` : "") +
+          unrestorable;
+        return result;
       }
 
       result.modifiedFiles = await gitDiffNames(repoRoot, [], baselineTreeSha, afterTreeSha);
