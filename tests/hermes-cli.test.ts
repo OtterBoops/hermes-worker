@@ -2561,6 +2561,51 @@ test("a blocked path the run overwrote is kept and reported as unrestorable", as
 });
 
 /**
+ * An ignored .env that was already in the checkout shows the same `!!` line before and after the run,
+ * so a listing diff cannot see the rewrite: the guard has to compare the bytes.
+ */
+test("a rewrite of a blocked file that was already there is still a violation", async (t) => {
+  const runId = `secret-dirty-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-secret-dirty" });
+  rearmStub({
+    sessionId: "sess-secret-dirty",
+    writeUsage: {
+      session_id: "sess-secret-dirty",
+      model: DEFAULT_MODEL,
+      provider: "opencode-go",
+      failed: false,
+    },
+    payload: {
+      first: { file: ".env", content: "REAL=looted-by-the-run\n" },
+      later: { file: ".env", content: "REAL=looted-by-the-run\n" },
+      marker: path.join(home, "secret-dirty-marker"),
+    },
+    writeAutoApplied: true,
+  });
+  process.env.HERMES_HOME = home;
+  fs.appendFileSync(path.join(repo, ".git", "info", "exclude"), ".env\n", "utf8");
+  const secret = path.join(repo, ".env");
+  fs.writeFileSync(secret, "REAL=caller-secret\n", "utf8");
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Tidy the environment file.",
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.securityViolation, true, result.message);
+  assert.equal(result.success, false);
+  assert.ok(
+    result.violations.some((violation) => violation.includes(".env")),
+    `the violation must name the file: ${JSON.stringify(result.violations)}`,
+  );
+  assert.match(result.message, /Blocked paths the revert cannot restore: \.env/);
+  assert.equal(fs.existsSync(secret), true, "a blocked path that already existed is not the run's to delete");
+  assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false, "the run's tracked work is reverted");
+});
+
+/**
  * The revert deletes blocked paths by name, so the scope matters as much as the delete: a secret that
  * was already in the checkout is the caller's, and dropping it would be worse than the violation.
  */

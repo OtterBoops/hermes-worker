@@ -1386,6 +1386,68 @@ const splitBlockedChanges = (
 };
 
 /**
+ * Content digest of a path, recursing into a directory: a blocked file that was already there keeps
+ * the same status line when the run rewrites or deletes it, and an ignored secret dir hides what the
+ * run wrote inside it, so the listing cannot be the evidence.
+ */
+const pathFingerprint = (absolute: string): string => {
+  const digest = createHash("sha1");
+  const visit = (target: string): void => {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(target);
+    } catch {
+      digest.update("missing\0");
+      return;
+    }
+    if (stat.isSymbolicLink()) {
+      digest.update("link:");
+      try {
+        digest.update(fs.readlinkSync(target));
+      } catch {
+        digest.update("unreadable");
+      }
+      digest.update("\0");
+      return;
+    }
+    if (stat.isDirectory()) {
+      digest.update(`dir:${stat.mode}\0`);
+      let names: string[] = [];
+      try {
+        names = fs.readdirSync(target).sort();
+      } catch {
+        // An unreadable directory has no listing to compare, which is already a difference.
+      }
+      for (const name of names) {
+        digest.update(`name:${name}\0`);
+        visit(path.join(target, name));
+      }
+      return;
+    }
+    digest.update(`file:${stat.mode}:${stat.size}:`);
+    try {
+      digest.update(fs.readFileSync(target));
+    } catch {
+      digest.update("unreadable");
+    }
+    digest.update("\0");
+  };
+  visit(absolute);
+  return digest.digest("hex");
+};
+
+const fingerprintBlockedPaths = (repoRoot: string, paths: Iterable<string>): Map<string, string> => {
+  const fingerprints = new Map<string, string>();
+  for (const posix of paths) {
+    if (!isBlockedRelativePath(posix)) continue;
+    const absolute = path.resolve(repoRoot, posix);
+    if (!isInsidePath(repoRoot, absolute)) continue;
+    fingerprints.set(posix, pathFingerprint(absolute));
+  }
+  return fingerprints;
+};
+
+/**
  * Files a baseline port never carries into the worktree: `.worktrees` would nest the bridge's own
  * checkouts, and `node_modules` is regenerable bulk that only slows the copy down.
  */
@@ -1829,6 +1891,12 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
   const baselineTreeSha = baseline.treeSha;
   // Ignored entries are invisible to a diff, so the guard compares listings instead of trees.
   const statusBefore = new Set(await statusEntries(repoRoot));
+  // A blocked path that was already in the checkout may show the same status line afterwards, so its
+  // bytes are fingerprinted before the run and compared once it ends.
+  const blockedBefore = fingerprintBlockedPaths(
+    repoRoot,
+    new Set([...posixPaths(baseline.skipped), ...statusPaths(statusBefore)]),
+  );
 
   // Turn 2+ of one conversation continues the session the last turn left behind, and the delta
   // prompt is built from the tree that turn ended on.
@@ -2072,6 +2140,13 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       // A blocked path is absent from both trees, so "was it there already" comes from the baseline
       // snapshot's skipped list and the status listing taken before the run.
       const existedBefore = new Set([...posixPaths(baseline.skipped), ...statusPaths(statusBefore)]);
+      // A blocked path the run rewrote or deleted kept its old listing line (or lost it): the byte
+      // comparison is the only evidence, so a difference is reported as a written path by name.
+      const listedAsWritten = new Set(statusPaths(writtenDuringRun));
+      for (const [posix, before] of blockedBefore) {
+        if (listedAsWritten.has(posix)) continue;
+        if (pathFingerprint(path.resolve(repoRoot, posix)) !== before) writtenDuringRun.push(` M ${posix}`);
+      }
       const blocked = splitBlockedChanges(repoRoot, writtenDuringRun, existedBefore);
       const unrestorable = blocked.unrestorable.length > 0
         ? ` Blocked paths the revert cannot restore: ${blocked.unrestorable.join(", ")}.`
