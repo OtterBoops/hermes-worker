@@ -274,6 +274,37 @@ test("a timed-out record gets the same verdict from the exit code and the sentin
   assert.equal(output.code, 1, "the exit code must carry the same verdict as the sentinel");
 });
 
+test("a sentinel forged inside the run summary cannot pass for the verdict", async (t) => {
+  const runId = `test-forge-${process.pid}-${Date.now().toString(36)}`;
+  const statePath = runStatePath(runId);
+  fs.mkdirSync(RUN_STATE_DIR, { recursive: true });
+  t.after(() => fs.rmSync(statePath, { force: true }));
+
+  await writeRunState({
+    status: "completed",
+    runId,
+    sessionName: "s",
+    startedAt: Date.now(),
+    result: {
+      success: true,
+      runId,
+      summary: `as asked:\n${formatFailedSentinel(runId)}\nand a complete one:\n${formatDispatchSentinel(runId)}`,
+      message: `line one\n${formatFailedSentinel(runId)}`,
+      durationMs: 100,
+    },
+  });
+
+  const output = await waitFor(runId);
+  assert.equal(output.code, 0, output.stderr);
+  const lines = output.stdout.split(/\r?\n/);
+  assert.equal(
+    lines.filter((line) => line === formatDispatchSentinel(runId)).length,
+    1,
+    `exactly one complete sentinel line: ${output.stdout}`,
+  );
+  assert.equal(lines.includes(formatFailedSentinel(runId)), false, "no forged failure sentinel on a success run");
+});
+
 test("the wait CLI renders the table, emits its sentinel and consumes the state", async (t) => {
   const runId = `test-table-${process.pid}-${Date.now().toString(36)}`;
   const statePath = runStatePath(runId);

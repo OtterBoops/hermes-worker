@@ -419,6 +419,9 @@ const buildDetailBlock = (result: ResultShape | null | undefined): string[] => {
   return lines.length > 0 ? ["", "[Hermes Result Detail]", ...lines] : [];
 };
 
+/** A model-authored line must not start with the sentinel prefix a caller greps the verdict from. */
+const defuseSentinels = (text: string): string => text.replace(/<<<HERMES_DISPATCH_/g, "<<< HERMES_DISPATCH_");
+
 /** A crashed runner leaves no state file at all: that is a failure, not a reason to hang. */
 const finish = async (runId: string, state: RunState): Promise<void> => {
   const result = state.result as ResultShape | null | undefined;
@@ -430,13 +433,14 @@ const finish = async (runId: string, state: RunState): Promise<void> => {
     telemetry.status === "SUCCESS" ? `${formatDispatchSentinel(runId)}\n` : `${formatFailedSentinel(runId)}\n`,
   );
   // The summary is what the run actually said; the message is only the dispatch's verdict on it.
+  // Model-authored text must not carry a line a caller could mistake for the verdict sentinel.
   if (typeof result?.summary === "string" && result.summary.trim()) {
-    process.stdout.write(`\n[Hermes Summary]\n${result.summary.trim()}\n`);
+    process.stdout.write(`\n[Hermes Summary]\n${defuseSentinels(result.summary.trim())}\n`);
   }
   const detail = buildDetailBlock(result);
   if (detail.length > 0) process.stdout.write(`${detail.join("\n")}\n`);
   if (typeof result?.message === "string" && result.message.trim()) {
-    process.stdout.write(`${result.message.trim()}\n`);
+    process.stdout.write(`${defuseSentinels(result.message.trim())}\n`);
   }
 
   // Awaited, not fire-and-forget: the process exits as soon as this returns, and a pending rm
