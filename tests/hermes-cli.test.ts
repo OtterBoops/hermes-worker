@@ -3714,3 +3714,93 @@ test("early CLI detach with open delegation skips verifyCommand and warns not to
   assert.match(result.message, /2 subagent\(s\)/i);
   assert.match(result.message, /Do NOT re-dispatch/i);
 });
+
+test("a previous turn's usage ledger is not read as the next turn's detach proof", async (t) => {
+  const runId = `detach-turn2-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-detach-turn2" });
+  const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-detach-turn2-stub-"));
+  const prevHermesBin = process.env.HERMES_BIN;
+  const marker = path.join(home, "turn-marker");
+  const verifyCount = path.join(home, "verify-count");
+
+  const script = path.join(stubDir, "hermes.cjs");
+  fs.writeFileSync(
+    script,
+    [
+      'const fs = require("node:fs");',
+      'const argv = process.argv.slice(2);',
+      'const usageFile = argv[argv.indexOf("--usage-file") + 1];',
+      `const marker = ${JSON.stringify(marker)};`,
+      "const first = !fs.existsSync(marker);",
+      'if (first) fs.writeFileSync(marker, "1");',
+      'process.stderr.write("Session: sess-detach-turn2\\n");',
+      "if (first) {",
+      '  fs.writeFileSync("out.txt", "bad\\n");',
+      "  fs.writeFileSync(usageFile, JSON.stringify({ session_id: \"sess-detach-turn2\", model: " +
+        JSON.stringify(DEFAULT_MODEL) +
+        ", provider: \"opencode-go\", failed: false }));",
+      "  process.stdout.write(JSON.stringify({ type: \"result\", result: \"wrote bad\", session_id: \"sess-detach-turn2\" }) + \"\\n\");",
+      "} else {",
+      "  // Turn 2 detaches after a tool call: no terminal result frame and no ledger of its own.",
+      "  process.stdout.write(JSON.stringify({ type: \"tool_use\", id: \"c1\", name: \"terminal\", input: { command: \"echo hi\" } }) + \"\\n\");",
+      "  process.exit(0);",
+      "}",
+    ].join("\n"),
+  );
+  const bin = path.join(stubDir, process.platform === "win32" ? "hermes.cmd" : "hermes");
+  fs.writeFileSync(
+    bin,
+    process.platform === "win32"
+      ? `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`,
+  );
+  if (process.platform !== "win32") fs.chmodSync(bin, 0o755);
+  process.env.HERMES_BIN = bin;
+  process.env.HERMES_HOME = home;
+  t.after(() => {
+    if (prevHermesBin === undefined) delete process.env.HERMES_BIN;
+    else process.env.HERMES_BIN = prevHermesBin;
+    fs.rmSync(stubDir, { recursive: true, force: true });
+  });
+
+  // Turn 1 fails verification; a second run would pass it, so only the detach verdict can fail this.
+  fs.writeFileSync(
+    path.join(repo, "verify.mjs"),
+    [
+      'import fs from "node:fs";',
+      `const f = ${JSON.stringify(verifyCount)};`,
+      'const n = fs.existsSync(f) ? Number(fs.readFileSync(f, "utf8")) : 0;',
+      "fs.writeFileSync(f, String(n + 1));",
+      "if (n === 0) process.exit(3);",
+    ].join("\n"),
+    "utf8",
+  );
+  await git(repo, ["add", "verify.mjs"]);
+  await git(repo, ["commit", "-m", "add verify"]);
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Write out.txt.",
+    verifyCommand: "node verify.mjs",
+    maxTurns: 2,
+    runId,
+    fastWaitSeconds: 120,
+    sessionProbe: async () => ({
+      reasoning: null,
+      model: DEFAULT_MODEL,
+      provider: "opencode-go",
+      fallbackActive: false,
+      known: true,
+      tipSessionId: "sess-detach-turn2",
+      compactionCount: 0,
+      compactionSummary: null,
+      lastAssistantSummary: null,
+      activeSubagents: 0,
+    }),
+  })) as DispatchResult;
+
+  assert.equal(result.turns, 2, "the failed verification drove the second turn");
+  assert.equal(result.detached, true, `turn 2 detached and must be reported: ${result.message}`);
+  assert.equal(result.success, false);
+  assert.match(result.warning ?? "", /detached early/i);
+});

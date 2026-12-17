@@ -2011,6 +2011,9 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         }
 
         await fsp.writeFile(promptFile, promptText, "utf8");
+        // Each turn writes its own ledger: one left from the previous turn would be read as this
+        // turn's attribution and as proof it finished rather than detached.
+        await fsp.rm(usageFile, { force: true }).catch(() => undefined);
         const args = buildChatArgs({
           promptFile,
           repoRoot,
