@@ -175,17 +175,17 @@ Exports:
 
 ### 4.3 `src/project-binding.ts` - 1:1 Antigravity to Hermes Project Resolver
 
-Uses Node 26 `import { DatabaseSync } from "node:sqlite"` for reads.
+Reads Antigravity workspace metadata from JSON files, queries the Antigravity conversation summaries database with Node 26 `DatabaseSync` (`node:sqlite`, read-only), and loads Hermes projects through `runBridge` (`projects_list`).
 
 Exports:
-1. `fileUriToPath(uri: string): string` - converts `file:///...` URIs to filesystem paths.
+1. `fileUriToPath(uri: string): string` - converts `file:///...` URIs (percent-encoded drive letters and UNC authorities included) to filesystem paths.
 2. `normalizeForCompare(value: string): string` and `isAncestor(folder: string, target: string): boolean` - path normalization and containment helpers.
-3. `loadAntigravityProjects(dir?)` - loads `~/.gemini/config/projects/*.json`, reading `id`, `name`, and workspace folder URIs.
+3. `loadAntigravityProjects(dir?)` - loads `~/.gemini/config/projects/*.json`, reading `id`, `name`, and workspace folder URIs from `projectResources.resources[].gitFolder.folderUri` (or `folderUri`).
 4. `resolveAntigravityProject(options: { cwd?: string; conversationId?: string; project?: string; allowProvision?: boolean }): Promise<ResolvedProject>`
-   - Resolves the Antigravity project by conversation id (`conversation_summaries.db`), project name/id, or the most specific workspace folder containing `cwd`.
+   - Resolves the Antigravity project by conversation id (`conversation_summaries.db`), project id or name, or the most specific workspace folder containing `cwd`.
    - Resolves the repository root with `git rev-parse --show-toplevel` so a subdirectory or nested worktree maps to the repository root.
-   - Matches a Hermes project by filesystem path in `<HERMES_HOME>/projects.db`, falling back to slug/name.
-   - When no Hermes project matches and provisioning is allowed, runs `hermesCommand() project create <name> <repoRoot> --slug <slug>` and returns the created project record with `provisioned: true`.
+   - Matches a Hermes project by filesystem path only (a deepest ancestor folder match among Hermes project folders and `primary_path`). A shared basename or slug in another directory does not match.
+   - When no Hermes project matches and provisioning is allowed (an Antigravity project was selected or `allowProvision: true`), runs `hermesCommand() project create <name> <repoRoot> --slug <slug>` and returns the created project record with `provisioned: true`.
 
 ---
 
@@ -220,7 +220,7 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
    - `buildChatArgs` spawns `hermes chat` in the checkout (`--in <repoRoot>`) with `--query-file`, `--format stream-json`, `--source gui`, `--provider opencode-go`, and pinned `deepseek-v4.1-flash`/`high` defaults unless overridden.
    - Streams JSON events to the run log and collects tool calls, result text, tokens, usage ledger, and session id.
    - Resumes the conversation's session across dispatches; `resumeSessionId`, `newSession`, and `maxCompacts` control session continuation and rotation. A rotated session receives a handoff prompt with the compaction summary and modified files.
-   - Multi-turn verify loop: when `verifyCommand` is configured, `runVerifyCommand` runs in the checkout after each turn. A verification timeout is terminal; a failing verification feeds its output back as the next turn's task up to `maxTurns` (default 3, clamped 1..10). A failing final verification makes the dispatch fail.
+   - Multi-turn verify loop: when `verifyCommand` is configured, `runVerifyCommand` runs in the checkout after each turn. A verification timeout is terminal; a non-zero verification feeds its output back as the next turn's task up to `maxTurns` (default 3, clamped 1..10). The dispatch verdict is computed after the loop from the last verification's exit status.
    - If the Go allowance is refused and a fallback model answers turn 1, the dispatch fails closed (`modelFallback: true`), kills the fallback turn, reverts the checkout, and returns `success: false`.
    - Early CLI detach is detected when the client exits without a terminal `result` frame while delegated subagents or the gateway session may still be active; verification is skipped and the dispatch fails with a do-not-redispatch warning.
    - A run can be cancelled by another process (`hermes_worktree_action action=cancel`); the pipeline checks the run record between phases and stops without spawning another turn or verification into a reverted checkout.
