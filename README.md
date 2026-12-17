@@ -8,7 +8,7 @@ Hermes Agent, with guardrails and review built in.
 ```bash
 pnpm install
 pnpm run build     # emits dist/
-pnpm test          # node --test against tests/*.test.ts
+pnpm test          # node --import tsx --test against tests/*.test.ts
 ```
 
 `pnpm run start` serves the built server over stdio; `pnpm run dev` runs it from source.
