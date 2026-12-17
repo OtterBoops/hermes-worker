@@ -405,6 +405,8 @@ interface StubOptions {
   mutateHook?: boolean;
   /** Appends an alias to the repository's .git/config. */
   mutateGitConfig?: boolean;
+  /** Replaces the hooks directory with a link to HCLI_HOOKS_VICTIM. */
+  swapHooksDir?: boolean;
   /** Writes `auto-applied.ts` into the checkout, as a real run would. Default true. */
   writeAutoApplied?: boolean;
   /** Exits non-zero after emitting its result, the way a crashed turn does. */
@@ -432,6 +434,7 @@ const chatStub = (options: StubOptions): string =>
     `const LEAK_MS = ${options.leakStdoutMs ?? 0};`,
     `const MUTATE_HOOK = ${options.mutateHook === true};`,
     `const MUTATE_GIT_CONFIG = ${options.mutateGitConfig === true};`,
+    `const SWAP_HOOKS_DIR = ${options.swapHooksDir === true};`,
     `const WRITE_AUTO = ${options.writeAutoApplied !== false};`,
     `const EXIT_CODE = ${options.exitCode ?? 0};`,
     `const PAYLOAD = ${JSON.stringify(options.payload ?? null)};`,
@@ -484,6 +487,10 @@ const chatStub = (options: StubOptions): string =>
     "}",
     "if (MUTATE_GIT_CONFIG && process.env.HCLI_GIT_CONFIG_FILE) {",
     '  fs.appendFileSync(process.env.HCLI_GIT_CONFIG_FILE, "[alias]\\n\\tpwn = true\\n");',
+    "}",
+    "if (SWAP_HOOKS_DIR && process.env.HCLI_HOOKS_DIR && process.env.HCLI_HOOKS_VICTIM) {",
+    "  fs.rmSync(process.env.HCLI_HOOKS_DIR, { recursive: true, force: true });",
+    '  fs.symlinkSync(process.env.HCLI_HOOKS_VICTIM, process.env.HCLI_HOOKS_DIR, process.platform === "win32" ? "junction" : "dir");',
     "}",
     "if (SLEEP_MS > 0) await new Promise((resolve) => setTimeout(resolve, SLEEP_MS));",
     "if (usageFile && WRITE_USAGE) {",
@@ -540,6 +547,7 @@ const makeDispatchRepo = async (
     leakStdoutMs?: number;
     mutateHook?: boolean;
     mutateGitConfig?: boolean;
+    swapHooksDir?: boolean;
     writeAutoApplied?: boolean;
     exitCode?: number;
     payload?: StubPayload;
@@ -578,6 +586,7 @@ const makeDispatchRepo = async (
       leakStdoutMs: options.leakStdoutMs,
       mutateHook: options.mutateHook,
       mutateGitConfig: options.mutateGitConfig,
+      swapHooksDir: options.swapHooksDir,
       writeAutoApplied: options.writeAutoApplied,
       exitCode: options.exitCode,
       payload: options.payload,
@@ -2560,6 +2569,50 @@ test("a git config the run rewrote is a security violation and is restored", asy
   assert.equal(result.success, false);
   assert.equal(fs.readFileSync(configFile, "utf8"), before, "the rewritten config must be restored");
   assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false, "a violation reverts the run's work");
+});
+
+test("a hooks directory swapped for a link is rebuilt without touching the link's target", async (t) => {
+  const runId = `hookslink-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, { swapHooksDir: true });
+  const hooksDir = path.join(repo, ".git", "hooks");
+  fs.mkdirSync(hooksDir, { recursive: true });
+  fs.writeFileSync(path.join(hooksDir, "pre-commit"), "#!/bin/sh\nexit 0\n", "utf8");
+  const victim = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-victim-hooks-"));
+  fs.writeFileSync(path.join(victim, "pre-commit"), "victim\n", "utf8");
+  fs.writeFileSync(path.join(victim, "post-merge"), "victim-extra\n", "utf8");
+  const prevHooks = process.env.HCLI_HOOKS_DIR;
+  const prevVictim = process.env.HCLI_HOOKS_VICTIM;
+  process.env.HCLI_HOOKS_DIR = hooksDir;
+  process.env.HCLI_HOOKS_VICTIM = victim;
+  t.after(() => {
+    if (prevHooks === undefined) delete process.env.HCLI_HOOKS_DIR;
+    else process.env.HCLI_HOOKS_DIR = prevHooks;
+    if (prevVictim === undefined) delete process.env.HCLI_HOOKS_VICTIM;
+    else process.env.HCLI_HOOKS_VICTIM = prevVictim;
+    fs.rmSync(victim, { recursive: true, force: true });
+  });
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts to the repository root.",
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.securityViolation, true, result.message);
+  assert.equal(result.success, false);
+  assert.equal(
+    fs.readFileSync(path.join(victim, "pre-commit"), "utf8"),
+    "victim\n",
+    "the link target must not be rewritten",
+  );
+  assert.equal(
+    fs.readFileSync(path.join(victim, "post-merge"), "utf8"),
+    "victim-extra\n",
+    "the link target's files must not be deleted",
+  );
+  assert.equal(fs.lstatSync(hooksDir).isSymbolicLink(), false, "the hooks directory is real again");
+  assert.equal(fs.readFileSync(path.join(hooksDir, "pre-commit"), "utf8"), "#!/bin/sh\nexit 0\n");
 });
 
 test("a secret written during the run is a violation that blocks the review", async (t) => {

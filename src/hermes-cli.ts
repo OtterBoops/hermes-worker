@@ -1215,11 +1215,22 @@ type HooksSnapshot = Map<string, HookFile>;
 /**
  * mtime alone misses a rewrite inside one tick and a rewrite that puts the mtime back, and this
  * guard has to fail closed: the bytes are part of the key alongside the stat a hook cannot fake.
- * The same read keeps the bytes, because the revert has nothing else to restore from.
+ * A link is recorded by its target and never read through: restoring bytes through a link the run
+ * planted would write them wherever it points.
  */
 const readHookFile = (absolute: string): HookFile => {
   try {
-    const stat = fs.statSync(absolute);
+    const stat = fs.lstatSync(absolute);
+    if (stat.isSymbolicLink()) {
+      let target = "unreadable";
+      try {
+        target = fs.readlinkSync(absolute);
+      } catch {
+        // The link is still a change whatever it names.
+      }
+      return { signature: `link:${target}`, content: null, mode: 0o777 };
+    }
+    if (!stat.isFile()) return { signature: `other:${stat.mode}`, content: null, mode: stat.mode & 0o777 };
     const content = fs.readFileSync(absolute);
     return {
       signature: `${stat.mtimeMs}:${stat.size}:${createHash("sha1").update(content).digest("hex")}`,
@@ -1245,7 +1256,14 @@ const snapshotHooks = (hooksDir: string): HooksSnapshot => {
     for (const entry of entries) {
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
       const absolute = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(absolute);
+      } catch {
+        continue;
+      }
+      // A linked entry is recorded as itself, never descended into or read through.
+      if (!stat.isSymbolicLink() && stat.isDirectory()) {
         walk(absolute, relative, depth + 1);
         continue;
       }
@@ -1286,10 +1304,63 @@ const restoreHooks = (hooksDir: string, before: HooksSnapshot, after: HooksSnaps
 
   for (const [relative, entry] of before) {
     if (after.get(relative)?.signature === entry.signature) continue;
-    const failure = restoreFile(path.join(hooksDir, relative), entry, relative);
+    const failure = restoreFile(prepareHookTarget(hooksDir, relative), entry, relative);
     if (failure) failures.push(failure);
   }
 
+  return failures;
+};
+
+/** Resolves a hook entry path inside a verified hooks dir, clearing any link in a parent component. */
+const prepareHookTarget = (hooksDir: string, relative: string): string => {
+  const segments = relative.split("/").filter(Boolean);
+  let current = hooksDir;
+  for (const segment of segments.slice(0, -1)) {
+    current = path.join(current, segment);
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.lstatSync(current);
+    } catch {
+      stat = null;
+    }
+    if (stat && (stat.isSymbolicLink() || !stat.isDirectory())) {
+      fs.rmSync(current, { force: true, recursive: true });
+      stat = null;
+    }
+    if (stat === null) fs.mkdirSync(current, { recursive: true });
+  }
+  return path.join(current, segments[segments.length - 1] ?? "");
+};
+
+/**
+ * Rebuilds a hooks directory the run replaced. Walking the replacement would follow the run's link,
+ * so the directory is removed by lstat (a link goes, its target stays) and the baseline is written
+ * into a freshly created real directory.
+ */
+const restoreHooksRoot = (
+  hooksDir: string,
+  before: HooksSnapshot,
+  existed: boolean,
+): string[] => {
+  if (!existed) {
+    try {
+      fs.rmSync(hooksDir, { force: true, recursive: true });
+      return [];
+    } catch (error) {
+      return [`hooks directory (${errorMessage(error)})`];
+    }
+  }
+  const failures: string[] = [];
+  try {
+    fs.rmSync(hooksDir, { force: true, recursive: true });
+    fs.mkdirSync(hooksDir, { recursive: true });
+  } catch (error) {
+    return [`hooks directory (${errorMessage(error)})`];
+  }
+  for (const [relative, entry] of before) {
+    const failure = restoreFile(prepareHookTarget(hooksDir, relative), entry, relative);
+    if (failure) failures.push(failure);
+  }
   return failures;
 };
 
@@ -1297,12 +1368,37 @@ const restoreHooks = (hooksDir: string, before: HooksSnapshot, after: HooksSnaps
 const restoreFile = (target: string, entry: HookFile, label: string): string | null => {
   if (entry.content === null) return `${label} (no baseline bytes were readable)`;
   try {
+    let existing: fs.Stats | null = null;
+    try {
+      existing = fs.lstatSync(target);
+    } catch {
+      existing = null;
+    }
+    // A link or directory sitting at the target is removed by lstat before the bytes are written.
+    if (existing && !existing.isFile()) fs.rmSync(target, { force: true, recursive: true });
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, entry.content);
     fs.chmodSync(target, entry.mode);
     return null;
   } catch (error) {
     return `${label} (${errorMessage(error)})`;
+  }
+};
+
+/** What a guarded path is right now: a link is named as a link so a swap cannot pass for a rename. */
+const pathIdentity = (target: string): string | null => {
+  try {
+    const stat = fs.lstatSync(target);
+    const kind = stat.isSymbolicLink() ? "link" : stat.isDirectory() ? "dir" : "file";
+    let real = target;
+    try {
+      real = fs.realpathSync(target);
+    } catch {
+      real = target;
+    }
+    return `${kind}:${real}`;
+  } catch {
+    return null;
   }
 };
 
@@ -1896,6 +1992,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
   // the real hooks dir afterwards catches anything a hook wrote despite it.
   const hooksDir = await resolveHooksDir(repoRoot);
   const hooksBefore = hooksDir ? snapshotHooks(hooksDir) : null;
+  const hooksRootBefore = hooksDir ? pathIdentity(hooksDir) : null;
   const gitConfigPath = await resolveGitConfigPath(repoRoot);
   const gitConfigBefore = gitConfigPath ? readHookFile(gitConfigPath) : null;
   const emptyHooksDir = path.join(os.tmpdir(), "hermes-worker-empty-hooks", runId);
@@ -2178,14 +2275,21 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       const adminUnrestored: string[] = [];
       let hooksChanged = false;
       if (hooksDir && hooksBefore) {
-        // One read of the directory: the same listing decides the violation and what to put back.
-        const hooksAfter = snapshotHooks(hooksDir);
-        const touched = changedHooks(hooksBefore, hooksAfter);
-        if (touched.length > 0) {
+        if (pathIdentity(hooksDir) !== hooksRootBefore) {
+          // The hooks dir was replaced (or created): walking it now would follow the run's link.
           hooksChanged = true;
-          adminViolations.push(...touched.map((hook) => `git hook changed: ${hook}`));
-          // Restored by hand: `.git` is in neither snapshot, so the tree restore cannot reach it.
-          adminUnrestored.push(...restoreHooks(hooksDir, hooksBefore, hooksAfter));
+          adminViolations.push("git hook changed: hooks directory");
+          adminUnrestored.push(...restoreHooksRoot(hooksDir, hooksBefore, hooksRootBefore !== null));
+        } else {
+          // One read of the directory: the same listing decides the violation and what to put back.
+          const hooksAfter = snapshotHooks(hooksDir);
+          const touched = changedHooks(hooksBefore, hooksAfter);
+          if (touched.length > 0) {
+            hooksChanged = true;
+            adminViolations.push(...touched.map((hook) => `git hook changed: ${hook}`));
+            // Restored by hand: `.git` is in neither snapshot, so the tree restore cannot reach it.
+            adminUnrestored.push(...restoreHooks(hooksDir, hooksBefore, hooksAfter));
+          }
         }
       }
       let configChanged = false;
