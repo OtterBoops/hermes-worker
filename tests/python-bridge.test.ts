@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runBridge, type SubagentActivity } from "../src/python-bridge.js";
+import { run } from "../src/exec.js";
+import { BRIDGE_SCRIPT, runBridge, type SubagentActivity } from "../src/python-bridge.js";
 import { managePendingWrites, type PendingWritesResult, type SalvageOutcome } from "../src/memory-manager.js";
 import { resolveHermesPython } from "../src/hermes-paths.js";
 import { DatabaseSync } from "node:sqlite";
@@ -323,6 +324,98 @@ test("subagent activity baselines, then reports only the children's new messages
     ["20260101_120000_bbbbbb"],
     "a child that started before the turn is never replayed",
   );
+});
+
+/** Runs the bridge script with the Gateway RPC modules stubbed in sys.modules, gateway "online". */
+const runBridgeWithFakeGateway = async (
+  t: TestContext,
+  home: string,
+  request: Record<string, unknown>,
+): Promise<Record<string, unknown>> => {
+  const python = await interpreterPath();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-bridge-fake-gw-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = path.join(dir, "bridge.py");
+  const launcher = path.join(dir, "launcher.py");
+  const requestPath = path.join(dir, "request.json");
+  const responsePath = path.join(dir, "response.json");
+  fs.writeFileSync(script, BRIDGE_SCRIPT, "utf8");
+  fs.writeFileSync(requestPath, JSON.stringify(request), "utf8");
+  fs.writeFileSync(
+    launcher,
+    [
+      "import runpy, sys, types",
+      "rt = types.ModuleType('hermes_cli.gateway_runtime')",
+      "rt.attachable = lambda discovery: True",
+      "rt.discover_gateway_endpoint = lambda home, timeout=0.4: types.SimpleNamespace(endpoint='fake')",
+      "gc = types.ModuleType('hermes_cli.gateway_client')",
+      "class _Client:",
+      "    async def __aenter__(self): return self",
+      "    async def __aexit__(self, *args): return False",
+      "    async def rpc(self, method, **kwargs):",
+      "        if method == 'subagent.list':",
+      "            return {'subagents': [{'subagent_id': 'gw-child-1', 'goal': 'gateway child', 'started_at': 2, 'status': 'running', 'tool_count': 2}]}",
+      "        return {}",
+      "gc.connect_gateway = lambda endpoint: _Client()",
+      "sys.modules['hermes_cli.gateway_runtime'] = rt",
+      "sys.modules['hermes_cli.gateway_client'] = gc",
+      "target, request, response = sys.argv[1], sys.argv[2], sys.argv[3]",
+      "sys.argv = [target, request, response]",
+      "runpy.run_path(target, run_name='__main__')",
+    ].join("\n"),
+    "utf8",
+  );
+  const result = await run(
+    python,
+    ["-I", "-X", "utf8", launcher, script, requestPath, responsePath],
+    {
+      env: {
+        ...process.env,
+        HERMES_HOME: home,
+        HERMES_AGENT_ROOT: path.join(home, "hermes-agent"),
+        PYTHONIOENCODING: "utf-8",
+        PYTHONUTF8: "1",
+      },
+      timeoutMs: 60_000,
+    },
+  );
+  assert.equal(result.code, 0, result.stderr || result.stdout);
+  return JSON.parse(fs.readFileSync(responsePath, "utf8")) as Record<string, unknown>;
+};
+
+test("gateway subagent children do not suppress the message cursor", async (t) => {
+  const { home, available } = await makeBridgeHome(t);
+  if (!available) return;
+
+  seedStore(home, (db) => {
+    db.exec(SUBAGENT_SCHEMA);
+    const session = db.prepare(
+      "INSERT INTO sessions (id, parent_session_id, source, title, started_at, ended_at, message_count, tool_call_count) VALUES (?,?,?,?,?,?,?,?)",
+    );
+    session.run("parent-gw", null, "cli", "the run", 1, null, 1, 0);
+    session.run("child-gw", "parent-gw", "subagent", "Subagent: child", 2, null, 1, 1);
+    db.prepare("INSERT INTO messages (session_id, role, tool_name, content) VALUES (?,?,?,?)").run(
+      "child-gw",
+      "assistant",
+      null,
+      "step one",
+    );
+  });
+
+  const response = await runBridgeWithFakeGateway(t, home, {
+    op: "subagent_activity",
+    parentSessionId: "parent-gw",
+    sinceMessageId: 0,
+  });
+  assert.equal(response.ok, true, JSON.stringify(response));
+  const activity = response.result as SubagentActivity;
+  assert.equal(
+    activity.children.some((child) => child.id === "gw-child-1"),
+    true,
+    "the gateway child list is still reported",
+  );
+  assert.equal(activity.messages.length, 1, "the message tail is read from the store even with a gateway");
+  assert.equal(activity.cursor > 0, true, "the cursor advances from the store's message ids");
 });
 
 test("subagent polling returns an empty batch when there is no session store", async (t) => {

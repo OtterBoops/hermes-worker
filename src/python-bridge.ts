@@ -812,8 +812,9 @@ def op_subagent_activity(request):
         "messages": [],
     }
 
-    # Prefer the live Gateway RPC over opening state.db directly; fall back to read-only SQLite
-    # only when the Gateway is offline (e.g. headless/offline test fixtures).
+    # Prefer the live Gateway RPC for the child list, but still read messages and the cursor from
+    # the store: the list RPC has no message tail, and returning early starved the live log.
+    children_from_gateway = False
     try:
         import asyncio
         from hermes_cli.gateway_runtime import attachable, discover_gateway_endpoint
@@ -847,7 +848,7 @@ def op_subagent_activity(request):
                         "toolCallCount": int(s.get("tool_count") or 0),
                     })
                 out["children"] = children_out[:SUBAGENT_CHILD_LIMIT]
-                return out
+                children_from_gateway = True
     except Exception:
         pass
 
@@ -860,7 +861,8 @@ def op_subagent_activity(request):
     try:
         conn = sqlite3.connect("file:{}?mode=ro".format(db_path.as_posix()), uri=True, timeout=3.0)
         conn.row_factory = sqlite3.Row
-        out["children"] = _subagent_children(conn, scope, scope_args)
+        if not children_from_gateway:
+            out["children"] = _subagent_children(conn, scope, scope_args)
         children = "SELECT id FROM sessions WHERE {}".format(scope)
         if since_id is None:
             row = conn.execute(
