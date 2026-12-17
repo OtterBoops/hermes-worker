@@ -1598,7 +1598,8 @@ export const restoreWorkingTreeSnapshot = async (
     return { restored: [], deleted: [] };
   }
   const added = await gitDiffNames(repoRoot, ["--diff-filter=A"], baselineTreeSha, afterTreeSha);
-  const changed = await gitDiffNames(repoRoot, ["--diff-filter=MD"], baselineTreeSha, afterTreeSha);
+  // T is a kind change (file <-> link): nothing in MD names it, and the revert would drop it.
+  const changed = await gitDiffNames(repoRoot, ["--diff-filter=MDT"], baselineTreeSha, afterTreeSha);
 
   const deleted: string[] = [];
   // Deepest first: a file created inside a directory the baseline holds as a file would otherwise

@@ -316,6 +316,38 @@ test("restoring a snapshot brings back a file the run deleted", async (t) => {
   assert.equal(fs.readFileSync(path.join(repo, "doomed.ts"), "utf8"), "export const doomed = 1;\n");
 });
 
+test("restoring a snapshot reverts a typechange instead of leaving the new kind in place", async (t) => {
+  const { repo } = await makeRepo(t);
+  fs.writeFileSync(path.join(repo, "link.txt"), "value\n", "utf8");
+  await git(repo, ["add", "link.txt"]);
+  await git(repo, ["commit", "-m", "track link.txt"]);
+  const baseline = await captureWorkingTreeSnapshot(repo);
+
+  // The run replaced the file with a link (`T` in diff-tree). Built through plumbing so the fixture
+  // does not depend on the host being allowed to create symlinks.
+  const index = path.join(repo, "typechange.index");
+  t.after(() => fs.rmSync(index, { force: true }));
+  const indexEnv = { ...GIT_IDENTITY, GIT_INDEX_FILE: index };
+  const plumbing = (args: string[]) => run("git", args, { cwd: repo, env: indexEnv, timeoutMs: 60_000 });
+  const blobSrc = path.join(repo, "blob-src.tmp");
+  fs.writeFileSync(blobSrc, "target-path", "utf8");
+  const linkBlob = (await git(repo, ["hash-object", "-w", blobSrc])).trim();
+  fs.rmSync(blobSrc);
+  assert.equal((await plumbing(["read-tree", baseline.treeSha])).code, 0);
+  assert.equal((await plumbing(["update-index", "--add", "--cacheinfo", `120000,${linkBlob},link.txt`])).code, 0);
+  const afterTree = (await plumbing(["write-tree"])).stdout.trim();
+  assert.match(
+    await git(repo, ["diff-tree", "--no-renames", "--name-status", baseline.treeSha, afterTree]),
+    /^T\tlink\.txt$/m,
+  );
+
+  fs.writeFileSync(path.join(repo, "link.txt"), "run wrote this\n", "utf8");
+
+  const restored = await restoreWorkingTreeSnapshot(repo, baseline.treeSha, afterTree);
+  assert.deepEqual(restored.restored, ["link.txt"]);
+  assert.equal(fs.readFileSync(path.join(repo, "link.txt"), "utf8"), "value\n");
+});
+
 test("an identical pair of trees diffs and restores to nothing", async (t) => {
   const { repo } = await makeRepo(t);
   const baseline = await captureWorkingTreeSnapshot(repo);
