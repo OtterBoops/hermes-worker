@@ -10,6 +10,7 @@ import {
   BLOCKED_DIRECTORY_SEGMENTS,
   BLOCKED_PATH_PATTERNS,
   injectWorkerBoundary,
+  normalizeGuardrailPath,
   scanPromptForSecrets,
   validateModifiedFiles,
 } from "./guardrails.js";
@@ -1448,16 +1449,17 @@ export const resolveGitConfigPath = (repoRoot: string): Promise<string | null> =
 
 /** The one blocked-path rule: the violation scan and the revert that follows it must agree. */
 const isBlockedRelativePath = (posix: string): boolean => {
-  const segments = posix.split("/").filter(Boolean);
+  const normalized = normalizeGuardrailPath(posix);
+  const segments = normalized.split("/").filter(Boolean);
   // An ignored directory is listed as the directory alone, so every segment of it is a directory.
-  const directories = posix.endsWith("/") ? segments : segments.slice(0, -1);
+  const directories = normalized.endsWith("/") ? segments : segments.slice(0, -1);
   // The same precedence validateModifiedFiles uses: a blocked directory wins over the exemption.
   if (BLOCKED_DIRECTORY_SEGMENTS.some((pattern) => directories.some((directory) => pattern.test(directory)))) {
     return true;
   }
   // Basename, like validateModifiedFiles: a nested `docs/.env.example` is the same template.
-  if (ENV_TEMPLATE.test(path.posix.basename(posix))) return false;
-  return BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(posix));
+  if (ENV_TEMPLATE.test(path.posix.basename(normalized))) return false;
+  return BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(normalized));
 };
 
 /**
