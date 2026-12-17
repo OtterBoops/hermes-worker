@@ -357,8 +357,9 @@ const readLockSnapshot = async (): Promise<LockSnapshot | null> => {
  */
 const snapshotIsAbandoned = (snapshot: LockSnapshot): boolean => {
   const pid = Number.parseInt(snapshot.raw.trim(), 10);
-  if (Number.isFinite(pid) && pid > 0) return !isPidAlive(pid);
-  // A lock whose owner has not written its pid yet is only old, never abandoned.
+  if (Number.isFinite(pid) && pid > 0 && !isPidAlive(pid)) return true;
+  // A recycled pid answers for a holder that is long gone, and the protected section is a read plus
+  // one rename, so age decides the rest: a lock this old is abandoned whichever process it names.
   return Date.now() - snapshot.mtimeMs > LOCK_STALE_MS;
 };
 
