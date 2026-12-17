@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import crossSpawn from "cross-spawn";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -828,7 +828,7 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
     };
 
     const command = hermesCommand();
-    const child = spawn(command.file, [...command.prefixArgs, ...args], {
+    const child = crossSpawn(command.file, [...command.prefixArgs, ...args], {
       cwd,
       windowsHide: true,
       env,

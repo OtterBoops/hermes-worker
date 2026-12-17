@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import crossSpawn from "cross-spawn";
 
 export const isWindows = process.platform === "win32";
 
@@ -127,7 +128,7 @@ export const run = (
     let graceTimer: NodeJS.Timeout | null = null;
     let fallbackTimer: NodeJS.Timeout | null = null;
 
-    const child = spawn(file, args, {
+    const child = crossSpawn(file, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
       windowsHide: true,

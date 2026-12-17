@@ -122,26 +122,24 @@ test("hermesCommand spawns a native bin as itself", (t) => {
   assert.deepEqual(hermesCommand(), { file: hermesExe(), prefixArgs: [] });
 });
 
-test("hermesCommand sends a .cmd wrapper through the command interpreter, and it runs", async (t) => {
+test("hermesCommand hands a .cmd wrapper to cross-spawn, with spaced paths and args intact", async (t) => {
   if (!isWindows) return;
   const home = withHome(t);
-  // A space in the path proves the spawn quoting, and a .cmd cannot be spawned without a shell.
+  // A space in the path and one in an argument used to split a hand-built cmd /c line.
   const dir = path.join(home, "hermes bin");
   fs.mkdirSync(dir, { recursive: true });
   const bin = path.join(dir, "hermes wrapper.cmd");
-  fs.writeFileSync(bin, "@echo off\r\necho RAN=%~1 %~2\r\nexit /b 0\r\n", "utf8");
+  fs.writeFileSync(bin, "@echo off\r\necho RAN=[%*]\r\nexit /b 0\r\n", "utf8");
   process.env.HERMES_BIN = bin;
 
   const command = hermesCommand();
-  assert.equal(path.basename(command.file).toLowerCase(), "cmd.exe");
-  assert.deepEqual(command.prefixArgs.slice(0, 2), ["/d", "/c"]);
-  assert.equal(command.prefixArgs[2], bin);
+  assert.deepEqual(command, { file: bin, prefixArgs: [] });
 
-  const result = await run(command.file, [...command.prefixArgs, "project", "create"], {
+  const result = await run(command.file, [...command.prefixArgs, "project", "create", "My Project"], {
     timeoutMs: 30_000,
   });
   assert.equal(result.code, 0, `the wrapper must run: ${result.error ?? result.stderr}`);
-  assert.match(result.stdout, /RAN=project create/);
+  assert.match(result.stdout, /RAN=\[.*project.*create.*"My Project"\]/);
 });
 
 test("pythonCandidates prefers HERMES_PYTHON, then a venv interpreter, then the store", (t) => {
