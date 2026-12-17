@@ -912,6 +912,9 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
       // The stream's own id wins: a compaction can advance the row past the one printed at start.
       if (!state.sessionId) state.sessionId = sessionId;
       onSessionId?.(state.sessionId);
+      // A delegation frame can arrive before the id on stderr, which left the poller unarmed: arm it
+      // now that the parent is known, or a silent delegate window is killed as a wedged process.
+      subagents.setActive(state.delegations.size > 0);
       abortOnFallback();
     };
 

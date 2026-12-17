@@ -3736,6 +3736,66 @@ test("an inherited core.hooksPath does not redirect the hook guard", async (t) =
   );
 });
 
+test("a delegation that starts before the session id lands on stderr still arms the poller", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-late-session-"));
+  const bin = path.join(dir, "hermes-late.mjs");
+  const previousBin = process.env.HERMES_BIN;
+  const previousHome = process.env.HERMES_HOME;
+  t.after(() => {
+    if (previousBin === undefined) delete process.env.HERMES_BIN;
+    else process.env.HERMES_BIN = previousBin;
+    if (previousHome === undefined) delete process.env.HERMES_HOME;
+    else process.env.HERMES_HOME = previousHome;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fs.writeFileSync(
+    bin,
+    [
+      'process.stdout.write(JSON.stringify({ type: "tool_use", id: "del-1", name: "delegate_task", input: {} }) + "\\n");',
+      'setTimeout(() => process.stderr.write("Session: parent-late\\n"), 30);',
+      "setTimeout(() => {",
+      '  process.stdout.write(JSON.stringify({ type: "result", result: "done", session_id: "parent-late" }) + "\\n");',
+      "  process.exit(0);",
+      "}, 2600);",
+    ].join("\n"),
+    "utf8",
+  );
+  process.env.HERMES_BIN = bin;
+  process.env.HERMES_HOME = dir;
+
+  let reads = 0;
+  const outcome = await execHermes({
+    args: [],
+    cwd: dir,
+    timeoutSeconds: 1,
+    repoRoot: dir,
+    env: process.env,
+    subagentPollMs: 80,
+    subagentReadActivity: async () => {
+      reads += 1;
+      return {
+        parentSessionId: "parent-late",
+        baseline: false,
+        cursor: reads,
+        children: [],
+        messages: [
+          {
+            id: reads,
+            sessionId: "20260101_120000_abc123",
+            role: "assistant",
+            toolName: null,
+            preview: "step " + String(reads),
+          },
+        ],
+      };
+    },
+  });
+
+  assert.equal(reads > 0, true, "the poller must arm once the session id lands on stderr");
+  assert.equal(outcome.timedOut, false, "subagent heartbeats must keep the inactivity timer alive");
+  assert.equal(outcome.state.sessionId, "parent-late");
+});
+
 test("early CLI detach with open delegation skips verifyCommand and warns not to re-dispatch", async (t) => {
   const runId = `detach-${process.pid}-${Date.now().toString(36)}`;
   const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-detach" });
