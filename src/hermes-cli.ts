@@ -142,7 +142,7 @@ export interface DispatchResult {
   changesKept: boolean;
   /** Turns this dispatch ran: more than one only when a verifyCommand drove another turn. */
   turns: number;
-  /** Exit status of the last verifyCommand run; null when no command was configured. */
+  /** Exit status of the last verifyCommand run; null when no command was configured or it exited without a status. */
   verifyExitCode: number | null;
   /** True when the last verifyCommand was killed at its timeout instead of finishing. */
   verifyTimedOut: boolean;
@@ -2148,6 +2148,8 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
 
       // The last turn's verdict: a verification retry only helps when the turn itself ran.
       let turnFailed = false;
+      /** True once a verifyCommand actually spawned; a null exit code with this set did not pass. */
+      let verificationRan = false;
       /** A process that never started has no exit code, so its failure is named separately. */
       let spawnFailure: string | null = null;
       /** One verdict at every point a cancel is noticed: the canceller owns the revert, not this loop. */
@@ -2279,6 +2281,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         if (isRunCancelled(runId)) return cancelled();
         result.verifyExitCode = verification.code;
         result.verifyTimedOut = verification.timedOut;
+        verificationRan = true;
         if (verification.code === 0) break;
         // A verification the clock killed is terminal: another turn would spend the same timeout
         // again, and its output is the timeout notice rather than a reproduction.
@@ -2300,11 +2303,10 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         });
       }
 
-      // A verification that never passed is a failed dispatch even when every turn exited 0: the
-      // caller asked for the command to hold, not for the attempt to be reported as success. A
-      // timed-out verification reports no exit code, so it has to fail this verdict on its own.
+      // A verification that ran and never exited 0 fails the dispatch even when every turn exited 0:
+      // the caller asked for the command to hold, and a signal kill or spawn error reports no code.
       const verificationFailed =
-        result.verifyTimedOut || (result.verifyExitCode !== null && result.verifyExitCode !== 0);
+        verificationRan && (result.verifyTimedOut || result.verifyExitCode !== 0);
       const failed = turnFailed || verificationFailed;
 
       result.sessionId = sessionId;

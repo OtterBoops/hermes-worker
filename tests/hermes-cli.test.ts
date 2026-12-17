@@ -1518,6 +1518,32 @@ test("a failing verify command drives another turn and the run passes once it ho
   assert.match(retry, /out\.txt is "bad", expected "good"/, "the command's output is the reproduction");
 });
 
+test("a verifyCommand that fails to spawn is a failed dispatch, not a pass", async (t) => {
+  const runId = `verify-null-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-verify-null" });
+  process.env.HERMES_HOME = home;
+  const previousComSpec = process.env.ComSpec;
+  if (process.platform === "win32") process.env.ComSpec = path.join(repo, "missing-cmd.exe");
+  t.after(() => {
+    if (previousComSpec === undefined) delete process.env.ComSpec;
+    else process.env.ComSpec = previousComSpec;
+  });
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Write a file, then the verification fails to spawn.",
+    verifyCommand: process.platform === "win32" ? "echo unreachable" : "kill -9 $$",
+    maxTurns: 1,
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.verifyExitCode, null);
+  assert.equal(result.verifyTimedOut, false);
+  assert.equal(result.success, false, "a configured verification that did not exit 0 must fail the dispatch");
+  assert.match(result.message, /Verification .* exited unknown after 1 turn\(s\)/);
+});
+
 test("a verification that never holds fails the dispatch and leaves the work in place", async (t) => {
   const runId = `verify-stuck-${process.pid}-${Date.now().toString(36)}`;
   const { repo, home } = await makeDispatchRepo(t, { sessionId: "sess-stuck" });
