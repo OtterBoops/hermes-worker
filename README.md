@@ -20,7 +20,7 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
 | `hermes_dispatch` | Run a task on Hermes directly in the repository checkout Antigravity has open. Snapshots the working tree before and after the run and returns the diff of exactly what Hermes changed, the session id, tool summary, DeepSeek reasoning and any staged memory writes. Multi-turn via `conversationId`, `resumeSessionId`, `newSession` and `maxCompacts`; `verifyCommand` feeds a failing check back as the next turn's task. |
 | `hermes_pending_writes` | `list` / `preview` / `diagnose` / `salvage` / `approve` / `reject` against Hermes' `write_approval` queue. |
 | `hermes_inspect_memory` | `MEMORY.md` / `USER.md` contents, entry counts and character usage, gate state, queue depth. |
-| `hermes_worktree_action` | `discard` reverts the checkout to the tree the run started from, scoped to the run's own changes; `cancel` stops a live run's process tree and then reverts the same way. `apply` is legacy only: a snapshot run is already in the checkout, so it refuses. |
+| `hermes_worktree_action` | `discard` reverts the checkout to the tree the run started from, scoped to the run's own changes; `cancel` stops a live run's process tree, interrupts its Hermes Gateway turn and waits for the session to go idle, then reverts the same way. `apply` is legacy only: a snapshot run is already in the checkout, so it refuses. |
 | `hermes_prune_worktrees` | Sweep legacy `.worktrees/agy-*` directories no running run owns, and prune git's worktree records. Dispatches no longer create worktrees; a running run's worktree and every branch are left untouched. |
 | `hermes_list_sessions` | Recent Hermes sessions, optionally scoped to a project path. |
 
@@ -34,10 +34,14 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
    `.git/index` is never touched. Tracked changes and untracked files are part of that baseline
    (blocked secret paths are skipped), so `git diff <baselineTreeSha>` reports strictly what Hermes
    changed and never re-reports the caller's in-progress edits.
-4. `hermes chat --query-file … --format stream-json --in <repository> -c <title> --create-if-missing
+4. `hermes chat --query-file … --format stream-json --in <repository> -c "<title> #<runId>" --create-if-missing
    --yolo --source gui --provider opencode-go --model deepseek-v4.1-flash --reasoning high` runs the
    turn directly in the checkout on the shared gateway, so Desktop streams it live. Model, reasoning
-   and provider are pinned defaults; the caller can override model/reasoning per dispatch.
+   and provider are pinned defaults; the caller can override model/reasoning per dispatch. A fresh session's
+   title carries the run id, because `-c <title> --create-if-missing` resolves an existing session with
+   the same title first: without the suffix a reused name (or `newSession: true`) would attach to an
+   older session instead of starting a new one. A requested reasoning level the provider clamps (e.g.
+   `ultra` -> `xhigh`) is named in a `[Hermes:Warn]` line and in the dispatch warning.
 5. A second turn of the same conversation resumes the session the last turn left behind and is told
    what changed under it since then. `resumeSessionId` continues a specific session, `newSession`
    starts fresh, and a session compacted `maxCompacts` times is rotated into a fresh session carrying
@@ -62,8 +66,14 @@ hide the session from Desktop pickers.
 ## Watching a run
 
 Every dispatch appends a human-readable tail to `<RUN_STATE_DIR>/<runId>.log` as Hermes emits
-events — `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, `[Hermes:Step]`. A read or search
-result is dropped because its `[Hermes:Tool]` line already names what was read. Running the
+events — `[Hermes:Start]`, `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, `[Hermes:Step]`,
+`[Hermes:Stderr]` and `[Hermes:Warn]`. A read or search result is dropped because its
+`[Hermes:Tool]` line already names what was read; a terminal call emits one `[Hermes:Exec]` line
+rather than both a Tool and an Exec line. Hermes' `tool_call_id` and name-only result events are
+correlated for suppression, and JSON-encoded result envelopes are unwrapped before clipping. Child
+stderr lines (retries, provider errors) are forwarded clipped and deduplicated; the `Session:`
+framing line is not. `wait.js` prints a throttled `[Hermes Worker] still running, <n>s elapsed, no
+new log output.` heartbeat during silent stretches (30s default, `HERMES_WAIT_HEARTBEAT_MS` override). Running the
 `waitCommand` from a `status: 'running'` answer streams those lines live, then prints a telemetry
 table and one sentinel line:
 

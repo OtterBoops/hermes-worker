@@ -25,7 +25,7 @@ import {
   resolveAntigravityProject,
   type ResolvedProject,
 } from "./project-binding.js";
-import { runBridge, type SubagentActivity } from "./python-bridge.js";
+import { interruptHermesSession, runBridge, type SubagentActivity, type InterruptSessionResult } from "./python-bridge.js";
 import { createStreamFormatter, createSubagentFormatter, openRunLog, type RunLog } from "./run-log.js";
 import {
   RUN_ID_PATTERN,
@@ -186,6 +186,21 @@ const ENV_TEMPLATE = /^\.env\.(example|template)$/i;
 const truncateTitle = (prompt: string, limit: number): string => {
   const flat = prompt.replace(/\s+/g, " ").trim();
   return flat.length <= limit ? flat : `${flat.slice(0, limit - 1)}…`;
+};
+
+/** Hermes rejects a session title longer than this (`sanitize_title`'s MAX_TITLE_LENGTH). */
+const MAX_SESSION_TITLE_LENGTH = 100;
+
+/**
+ * `-c <title> --create-if-missing` resolves an existing session with that title before creating a
+ * new one, so a fresh run must use a title no earlier run used. The runId suffix makes it unique,
+ * which keeps `newSession` and two runs with the same name from attaching to (or hijacking) each
+ * other's session.
+ */
+export const uniqueSessionTitle = (base: string, runId: string): string => {
+  const suffix = ` #${runId}`;
+  const room = Math.max(1, MAX_SESSION_TITLE_LENGTH - suffix.length);
+  return `${base.replace(/\s+/g, " ").trim().slice(0, room).trimEnd()}${suffix}`;
 };
 
 const makeRunId = (): string => {
@@ -951,6 +966,19 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
         subagents.setActive(state.delegations.size > 0);
       }
     });
+    // stderr carries session ids, retries and provider errors: the log gets the lines that are not
+    // framing, clipped and deduplicated so a repeated retry does not flood the tail.
+    let lastStderrLine: string | null = null;
+    const forwardStderrLine = (line: string): void => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      if (parseSessionIdLine(trimmed)) return;
+      if (/^session_id:\s*/i.test(trimmed)) return;
+      const flat = trimmed.replace(/\s+/g, " ");
+      if (flat === lastStderrLine) return;
+      lastStderrLine = flat;
+      log?.write([`[Hermes:Stderr] ${flat.length > 200 ? `${flat.slice(0, 199)}…` : flat}`]);
+    };
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
       resetTimer();
@@ -959,7 +987,10 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
       stderrBuffer += chunk;
       const lines = stderrBuffer.split(/\r?\n/);
       stderrBuffer = lines.pop() ?? "";
-      for (const line of lines) readSessionLine(line);
+      for (const line of lines) {
+        readSessionLine(line);
+        forwardStderrLine(line);
+      }
     });
 
     child.on("error", (error: Error) => {
@@ -984,6 +1015,10 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
         ingestStreamLine(buffer, state);
         log?.write(format(buffer));
         if (state.sessionId && state.sessionId !== previous) onSessionId?.(state.sessionId);
+      }
+      if (stderrBuffer.trim()) {
+        readSessionLine(stderrBuffer);
+        forwardStderrLine(stderrBuffer);
       }
       resolve({ state, timedOut, spawnError, stderr, code, childPid: child.pid ?? null, abortedFallback });
     };
@@ -1052,6 +1087,10 @@ interface SessionAfterRun {
   lastAssistantSummary: string | null;
   /** Count of child subagents still running (ended_at IS NULL) under this session. */
   activeSubagents?: number;
+  /** The level the session was asked for, as the Gateway reports it. */
+  reasoningEffort?: string | null;
+  /** The level the route actually sends: differs from the request when the provider clamps it. */
+  reasoningEffortWire?: string | null;
 }
 
 const sessionText = (value: unknown): string | null =>
@@ -1078,6 +1117,8 @@ const normaliseSessionInfo = (sessionId: string, info: unknown): SessionAfterRun
       typeof activeSubagents === "number" && Number.isFinite(activeSubagents) && activeSubagents > 0
         ? Math.floor(activeSubagents)
         : 0,
+    reasoningEffort: sessionText(record.reasoningEffort),
+    reasoningEffortWire: sessionText(record.reasoningEffortWire),
   };
 };
 
@@ -2007,6 +2048,25 @@ export const runVerifyCommand = async (
  * (before the run, after the run), so a rejected run is reverted by restoring those paths rather
  * than by throwing a worktree away.
  */
+/**
+ * A requested reasoning level the provider clamped is a silent downgrade unless it is named: the
+ * Gateway's session info reports both the requested and the wire level. Null when they agree.
+ */
+export const clampedReasoningWarning = (
+  requested: string,
+  info: { model?: string | null; provider?: string | null; reasoningEffortWire?: string | null } | null,
+): string | null => {
+  const requestedLevel = requested.trim().toLowerCase();
+  const wire = info?.reasoningEffortWire?.trim().toLowerCase();
+  if (!requestedLevel || !wire || wire === requestedLevel) return null;
+  const model = info?.model ?? "the model";
+  const provider = info?.provider;
+  return (
+    `reasoning '${requested.trim()}' is sent as '${wire}' on ${model}` +
+    `${provider ? ` (${provider})` : ""}: the provider clamps the requested level.`
+  );
+};
+
 export const dispatchHermesTask = async (options: DispatchOptions): Promise<DispatchOutcome> => {
   const scan = scanPromptForSecrets(options.prompt);
   if (!scan.safe) {
@@ -2127,6 +2187,21 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
   };
 
   let runLog: RunLog | null = null;
+  let reasoningWarned = false;
+  let startLogged = false;
+  let clampProbeStarted = false;
+  const warnOnClampedReasoning = (info: SessionAfterRun | null): void => {
+    if (reasoningWarned) return;
+    const line = clampedReasoningWarning(options.reasoning ?? DEFAULT_REASONING, {
+      model: info?.model ?? options.model ?? DEFAULT_MODEL,
+      provider: info?.provider,
+      reasoningEffortWire: info?.reasoningEffortWire,
+    });
+    if (!line) return;
+    reasoningWarned = true;
+    result.warning = result.warning ? `${result.warning} ${line}` : line;
+    runLog?.write([`[Hermes:Warn] ${line}`]);
+  };
   const runPipeline = async (): Promise<DispatchResult> => {
     const before = snapshotPendingIds();
     // Turn 1's prompt: the caller's task plus the boundary, and the workspace delta when a previous
@@ -2168,6 +2243,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         result.turns += 1;
         if (sessionId) {
           const info = await sessionProbe(sessionId, repoRoot).catch(() => null);
+          warnOnClampedReasoning(info);
           if (info && info.compactionCount >= maxCompacts) {
             // The session's own context is the budget: rotate before it is spent entirely, and hand
             // the fresh session what the old one cannot carry across.
@@ -2197,7 +2273,8 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         const args = buildChatArgs({
           promptFile,
           repoRoot,
-          sessionName: turnSessionName,
+          // A create must never resolve to an existing session by title; a resume ignores the name.
+          sessionName: sessionId ? turnSessionName : uniqueSessionTitle(turnSessionName, runId),
           model: options.model,
           reasoning: options.reasoning,
           skills: options.skills,
@@ -2216,6 +2293,19 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
             result.sessionId = reported;
             // Published mid-run so a waiter can name the session while it is still going.
             void publish({ ...runningState(), sessionId: reported });
+            if (!startLogged) {
+              startLogged = true;
+              runLog?.write([
+                `[Hermes:Start] model=${options.model ?? DEFAULT_MODEL} ` +
+                  `reasoning=${options.reasoning ?? DEFAULT_REASONING} session=${reported}`,
+              ]);
+            }
+            if (!clampProbeStarted) {
+              clampProbeStarted = true;
+              void readSessionAfterRun(reported, repoRoot)
+                .then((info) => warnOnClampedReasoning(info))
+                .catch(() => undefined);
+            }
           },
           onChildPid: (pid) => void publishChildPid(pid),
           log: runLog,
@@ -2415,6 +2505,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       const attributedProvider = usage?.provider ?? sessionRow?.provider ?? null;
       result.model = attributedModel;
       result.provider = attributedProvider;
+      warnOnClampedReasoning(sessionRow);
 
       const requestedModel = options.model || DEFAULT_MODEL;
       // A fallback is either explicit in the session's routing record, or proven by the ledger
@@ -2425,10 +2516,10 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       if (!result.abortedFallback) result.modelFallback = fallbackProven;
 
       if (result.modelFallback) {
-        result.warning =
-          result.warning ??
+        const fallbackWarning =
           `Ran on ${attributedModel ?? "unknown"} (${attributedProvider ?? "unknown"}) instead of ${requestedModel}: ` +
-            "the requested model was refused by its provider.";
+          "the requested model was refused by its provider.";
+        result.warning = result.warning ? `${fallbackWarning} ${result.warning}` : fallbackWarning;
         result.message = `Dispatch refused: Go allowance exhausted, ran on fallback ${attributedModel ?? "unknown"}. No changes are reviewable.`;
       } else if (usage === null && !sessionRow?.known) {
         attributionUnknown = true;
@@ -2713,8 +2804,10 @@ export const manageWorktree = async (options: {
   const activeRun = readRunState(runId);
 
   // Cancel is the only action allowed to interrupt a live run: it kills the tree and settles the run
-  // record, and the revert below is what puts the checkout back.
+  // record, interrupts the Gateway turn, and the revert below is what puts the checkout back.
   let killedChildren = 0;
+  let cancelSessionId: string | null = null;
+  let cancelInterrupt: InterruptSessionResult | null = null;
   if (options.action === "cancel") {
     // Published before the kill, never after: the pipeline notices its own cancellation by reading
     // this record when the child's close event lands, and a record written afterwards would arrive
@@ -2723,6 +2816,7 @@ export const manageWorktree = async (options: {
       // Re-read for the child handle: the pipeline may have published a verification pid since this
       // call started, and overwriting it would hide the process the kill below is aiming at.
       const settled = readRunState(runId) ?? activeRun;
+      cancelSessionId = typeof settled.sessionId === "string" && settled.sessionId ? settled.sessionId : null;
       await writeRunState({
         ...settled,
         status: "completed",
@@ -2748,6 +2842,21 @@ export const manageWorktree = async (options: {
           `Cancelled run '${runId}' but its process tree did not stop within ${CANCEL_QUIESCE_MS}ms; ` +
           "the checkout was left untouched. Retry the cancel once the run's child has exited.",
       };
+    }
+
+    // Killing the CLI client does not stop the Gateway turn it started: the gateway keeps editing
+    // the checkout in-process. Interrupt it and wait for it to go idle before reverting.
+    if (cancelSessionId) {
+      cancelInterrupt = await interruptHermesSession(cancelSessionId);
+      if (cancelInterrupt.gateway === "online" && !cancelInterrupt.idle) {
+        return {
+          success: false,
+          message:
+            `Cancelled the local process tree for run '${runId}' but Gateway session ${cancelSessionId} ` +
+            `did not go idle (${cancelInterrupt.reason || "still running"}); the checkout was left untouched. ` +
+            "Retry the cancel once the session is idle.",
+        };
+      }
     }
   }
 
@@ -2825,6 +2934,7 @@ export const manageWorktree = async (options: {
     const blockedNote = blockedUnrestorable.length > 0
       ? ` Blocked paths the revert could not restore: ${blockedUnrestorable.join(", ")}.`
       : "";
+    const interrupted = cancelInterrupt?.interrupted ? ` Interrupted Gateway session ${cancelSessionId}.` : "";
     return {
       success: true,
       reverted,
@@ -2833,6 +2943,7 @@ export const manageWorktree = async (options: {
           ? `${verb} run '${runId}'; ${repoRoot} already matched the tree the run started from.`
           : `${verb} run '${runId}': reverted ${reverted.length} file(s) in ${repoRoot}.`) +
         killed +
+        interrupted +
         blockedNote,
     };
   }

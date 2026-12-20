@@ -82,7 +82,6 @@ test("the formatter renders a result whose tool it never saw", () => {
 test("an exec tool gets its own command line", () => {
   const format = createStreamFormatter();
   assert.deepEqual(format(toolUse("t1", "terminal", { command: "pnpm run test" })), [
-    "[Hermes:Tool] terminal (pnpm run test)",
     "[Hermes:Exec] pnpm run test",
   ]);
 });

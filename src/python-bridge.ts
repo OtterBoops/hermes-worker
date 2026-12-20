@@ -662,6 +662,10 @@ def op_session_info(request):
             out["fallbackActive"] = True
         if isinstance(sess.get("tip_session_id"), str) and sess.get("tip_session_id"):
             out["tipSessionId"] = sess["tip_session_id"]
+        for field, key in (("reasoningEffort", "reasoning_effort"), ("reasoningEffortWire", "reasoning_effort_wire")):
+            value = sess.get(key)
+            if isinstance(value, str) and value:
+                out[field] = value
 
     if isinstance(gw_transcript, dict):
         msgs = gw_transcript.get("messages") or []
@@ -956,6 +960,93 @@ def op_sessions_list(request):
         conn.close()
 
 
+def _clip_reason(value):
+    return re.sub(r"\s+", " ", str(value or "")).strip()[:160]
+
+
+def op_interrupt_session(request):
+    """Interrupt the running Gateway turn of one session and wait for it to go idle."""
+    session_id = request.get("sessionId")
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("sessionId is required")
+    result = {"sessionId": session_id, "gateway": "unavailable", "interrupted": False, "idle": True, "reason": ""}
+    try:
+        import asyncio
+        import time
+        from hermes_cli.gateway_runtime import attachable, discover_gateway_endpoint
+        from hermes_cli.gateway_client import connect_gateway
+
+        discovery = discover_gateway_endpoint(get_hermes_home(), timeout=0.6)
+        if not (attachable(discovery) and discovery.endpoint is not None):
+            return result
+
+        async def _interrupt():
+            out = {"sessionId": session_id, "gateway": "online", "interrupted": False, "idle": False, "reason": ""}
+            async with connect_gateway(discovery.endpoint) as client:
+                subscription = None
+
+                async def _resume():
+                    nonlocal subscription
+                    snap = await client.rpc("session.resume", session_id=session_id, omit_messages=True)
+                    if isinstance(snap, dict):
+                        sub = snap.get("subscription_id")
+                        if isinstance(sub, str) and sub:
+                            subscription = sub
+                        return snap
+                    return {}
+
+                try:
+                    snap = await _resume()
+                    if not snap.get("running"):
+                        out["idle"] = True
+                        out["reason"] = "idle"
+                        return out
+                    generation = snap.get("execution_generation")
+                    try:
+                        await client.rpc(
+                            "session.interrupt", session_id=session_id, execution_generation=generation
+                        )
+                    except Exception as exc:
+                        out["reason"] = _clip_reason(exc)
+                        return out
+                    out["interrupted"] = True
+                    # Wait for the turn to stop before anything reverts the checkout: a turn still
+                    # writing would land edits after the revert.
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        await asyncio.sleep(0.25)
+                        try:
+                            snap = await _resume()
+                        except Exception as exc:
+                            out["reason"] = _clip_reason(exc)
+                            return out
+                        if not snap.get("running"):
+                            out["idle"] = True
+                            out["reason"] = "interrupted"
+                            return out
+                    out["reason"] = "still_running"
+                    return out
+                except Exception as exc:
+                    out["reason"] = _clip_reason(exc)
+                    if str(exc) == "not_found":
+                        # No live route: nothing is executing in the gateway for it.
+                        out["idle"] = True
+                    return out
+                finally:
+                    if isinstance(subscription, str) and subscription:
+                        try:
+                            await client.rpc(
+                                "session.detach", session_id=session_id, subscription_id=subscription
+                            )
+                        except Exception:
+                            pass
+
+        return asyncio.run(asyncio.wait_for(_interrupt(), timeout=12.0))
+    except Exception as exc:
+        result["reason"] = _clip_reason("{}: {}".format(type(exc).__name__, exc))
+        return result
+
+
 HANDLERS = {
     "inspect": op_inspect,
     "pending": op_pending,
@@ -967,6 +1058,7 @@ HANDLERS = {
     "session_info": op_session_info,
     "sessions_list": op_sessions_list,
     "subagent_activity": op_subagent_activity,
+    "interrupt_session": op_interrupt_session,
 }
 
 
@@ -1036,7 +1128,8 @@ export interface BridgeRequest {
     | "projects_list"
     | "session_info"
     | "sessions_list"
-    | "subagent_activity";
+    | "subagent_activity"
+    | "interrupt_session";
   subsystem?: "memory" | "skills" | "all";
   id?: string;
   sessionId?: string;
@@ -1069,6 +1162,9 @@ const validateRequest = (request: BridgeRequest): void => {
   // in Python: the cost of the mistake is a whole-store read every few seconds.
   if (request.op === "subagent_activity" && !request.parentSessionId) {
     throw new Error("subagent_activity requires parentSessionId");
+  }
+  if (request.op === "interrupt_session" && !request.sessionId) {
+    throw new Error("interrupt_session requires sessionId");
   }
 };
 
@@ -1162,6 +1258,35 @@ export const runBridge = async <T = unknown>(
   } finally {
     // A locked Windows temp dir must not mask the real error.
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+};
+
+/** Result of asking the Gateway to stop a run's session turn before reverting its checkout. */
+export interface InterruptSessionResult {
+  sessionId: string;
+  /** "online" when the Gateway answered; "unavailable" when no gateway was reachable. */
+  gateway: "online" | "unavailable";
+  interrupted: boolean;
+  /** True when the session is not executing a turn: after an interrupt, only once it stopped. */
+  idle: boolean;
+  /** "idle", "interrupted", "not_found", "still_running", or the gateway's refusal. */
+  reason: string;
+}
+
+/**
+ * Interrupts the Gateway turn for a session, waiting (bounded) for it to go idle. An unreachable
+ * Gateway is reported as `gateway: "unavailable"` with `idle: true` so a cancel on a machine without
+ * a gateway proceeds; a reachable Gateway whose session will not stop answers `idle: false`.
+ */
+export const interruptHermesSession = async (sessionId: string): Promise<InterruptSessionResult> => {
+  try {
+    return await runBridge<InterruptSessionResult>(
+      { op: "interrupt_session", sessionId },
+      { timeoutMs: 20_000 },
+    );
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { sessionId, gateway: "unavailable", interrupted: false, idle: true, reason: reason.slice(0, 160) };
   }
 };
 

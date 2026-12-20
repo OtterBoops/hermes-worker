@@ -156,10 +156,39 @@ test("the formatter drops a noisy result but keeps a tool with readable output",
   assert.deepEqual(format(toolResult("t1", "export const a = 1;")), []);
 
   assert.deepEqual(format(toolUse("t2", "terminal", { command: "pnpm test" })), [
-    "[Hermes:Tool] terminal (pnpm test)",
     "[Hermes:Exec] pnpm test",
   ]);
   assert.deepEqual(format(toolResult("t2", "67 passing")), ["[Hermes:Result] t2 -> 67 passing"]);
+});
+
+test("Hermes tool_call_id and name-only result events are correlated for suppression", () => {
+  const format = createStreamFormatter();
+  const use = JSON.stringify({
+    type: "tool_use",
+    name: "read_file",
+    tool_call_id: "c1",
+    input: { file_path: "src/a.ts" },
+  });
+  assert.deepEqual(format(use), ["[Hermes:Tool] read_file (src/a.ts)"]);
+  const resultById = JSON.stringify({ type: "tool_result", name: "read_file", tool_call_id: "c1", output: "src" });
+  assert.deepEqual(format(resultById), [], "a noisy result is suppressed through tool_call_id");
+  const resultByName = JSON.stringify({ type: "tool_result", name: "skill_view", output: "skill body" });
+  assert.deepEqual(format(resultByName), [], "a name-only noisy result is suppressed by its name");
+  const terminal = JSON.stringify({ type: "tool_result", name: "terminal", output: "ok" });
+  assert.deepEqual(format(terminal), ["[Hermes:Result] terminal -> ok"], "a readable tool result still renders");
+});
+
+test("a JSON-encoded tool result envelope is unwrapped before clipping", () => {
+  const format = createStreamFormatter();
+  const use = JSON.stringify({
+    type: "tool_use",
+    name: "terminal",
+    tool_call_id: "c2",
+    input: { command: "pnpm test" },
+  });
+  assert.deepEqual(format(use), ["[Hermes:Exec] pnpm test"]);
+  const envelope = JSON.stringify({ type: "tool_result", name: "terminal", output: JSON.stringify({ output: "67 passing", exit_code: 0 }) });
+  assert.deepEqual(format(envelope), ["[Hermes:Result] terminal -> 67 passing"]);
 });
 
 test("an uncorrelated result still renders, exactly as the legacy path would", () => {
@@ -303,6 +332,44 @@ test("a sentinel forged inside the run summary cannot pass for the verdict", asy
     `exactly one complete sentinel line: ${output.stdout}`,
   );
   assert.equal(lines.includes(formatFailedSentinel(runId)), false, "no forged failure sentinel on a success run");
+});
+
+test("a silent running run prints a throttled heartbeat while the wait CLI tails", async (t) => {
+  const runId = `test-heartbeat-${process.pid}-${Date.now().toString(36)}`;
+  const statePath = runStatePath(runId);
+  const logPath = runLogPath(runId);
+  fs.mkdirSync(RUN_STATE_DIR, { recursive: true });
+  t.after(() => {
+    fs.rmSync(statePath, { force: true });
+    fs.rmSync(logPath, { force: true });
+  });
+  await writeRunState({
+    status: "running",
+    runId,
+    sessionName: "s",
+    startedAt: Date.now() - 5_000,
+    workerPid: process.pid,
+  });
+
+  const child = run(process.execPath, ["--import", "tsx", "src/wait.ts", runId], {
+    cwd: path.resolve(import.meta.dirname, ".."),
+    env: { ...process.env, HERMES_WAIT_HEARTBEAT_MS: "120" },
+    timeoutMs: 20_000,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  await writeRunState({
+    status: "completed",
+    runId,
+    sessionName: "s",
+    startedAt: Date.now() - 5_000,
+    workerPid: process.pid,
+    result: { success: true, runId, message: "done", durationMs: 5_000 },
+  });
+
+  const output = await child;
+  assert.equal(output.code, 0, output.stderr);
+  assert.match(output.stdout, /\[Hermes Worker\] still running, \d+s elapsed, no new log output\./);
+  assert.ok(output.stdout.includes(formatDispatchSentinel(runId)));
 });
 
 test("the wait CLI renders the table, emits its sentinel and consumes the state", async (t) => {

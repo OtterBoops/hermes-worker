@@ -4,7 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { run } from "../src/exec.js";
-import { BRIDGE_SCRIPT, runBridge, type SubagentActivity } from "../src/python-bridge.js";
+import {
+  BRIDGE_SCRIPT,
+  runBridge,
+  type InterruptSessionResult,
+  type SubagentActivity,
+} from "../src/python-bridge.js";
 import { managePendingWrites, type PendingWritesResult, type SalvageOutcome } from "../src/memory-manager.js";
 import { resolveHermesPython } from "../src/hermes-paths.js";
 import { DatabaseSync } from "node:sqlite";
@@ -382,6 +387,210 @@ const runBridgeWithFakeGateway = async (
   assert.equal(result.code, 0, result.stderr || result.stdout);
   return JSON.parse(fs.readFileSync(responsePath, "utf8")) as Record<string, unknown>;
 };
+
+/**
+ * Runs the bridge with a scripted fake Gateway: `resume` answers are consumed in order (a string
+ * raises that reason), `interrupt` answers from the scenario, and every RPC is recorded.
+ */
+const runBridgeWithGatewayScenario = async (
+  t: TestContext,
+  home: string,
+  request: Record<string, unknown>,
+  scenario: {
+    resume: Array<Record<string, unknown> | string>;
+    interrupt?: Record<string, unknown> | string;
+    sessionInfo?: Record<string, unknown>;
+  },
+): Promise<{ response: Record<string, unknown>; calls: Array<{ method: string; params: Record<string, unknown> }> }> => {
+  const python = await interpreterPath();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-bridge-gw-scenario-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = path.join(dir, "bridge.py");
+  const launcher = path.join(dir, "launcher.py");
+  const requestPath = path.join(dir, "request.json");
+  const responsePath = path.join(dir, "response.json");
+  const scenarioPath = path.join(dir, "scenario.json");
+  const callsPath = path.join(dir, "calls.jsonl");
+  fs.writeFileSync(script, BRIDGE_SCRIPT, "utf8");
+  fs.writeFileSync(requestPath, JSON.stringify(request), "utf8");
+  fs.writeFileSync(scenarioPath, JSON.stringify(scenario), "utf8");
+  fs.writeFileSync(
+    launcher,
+    [
+      "import json, runpy, sys, types",
+      "scenario = json.loads(open(sys.argv[4], encoding='utf-8').read())",
+      "calls_log = sys.argv[5]",
+      "def record(name, params):",
+      "    with open(calls_log, 'a', encoding='utf-8') as f:",
+      "        f.write(json.dumps({'method': name, 'params': {k: v for k, v in params.items() if k != 'omit_messages'}}) + '\\n')",
+      "class _RPCError(Exception): pass",
+      "class _Client:",
+      "    resumes = 0",
+      "    async def __aenter__(self): return self",
+      "    async def __aexit__(self, *args): return False",
+      "    async def rpc(self, method, **kwargs):",
+      "        record(method, kwargs)",
+      "        if method == 'session.resume':",
+      "            items = scenario['resume']",
+      "            idx = min(_Client.resumes, len(items) - 1)",
+      "            _Client.resumes += 1",
+      "            item = items[idx]",
+      "            if isinstance(item, str): raise _RPCError(item)",
+      "            return item",
+      "        if method == 'session.info': return scenario.get('sessionInfo', {})",
+      "        if method == 'session.interrupt':",
+      "            item = scenario.get('interrupt', {})",
+      "            if isinstance(item, str): raise _RPCError(item)",
+      "            return item",
+      "        if method == 'session.detach': return {'detached': True}",
+      "        return {}",
+      "rt = types.ModuleType('hermes_cli.gateway_runtime')",
+      "rt.attachable = lambda discovery: True",
+      "rt.discover_gateway_endpoint = lambda home, timeout=0.4: types.SimpleNamespace(endpoint='fake')",
+      "gc = types.ModuleType('hermes_cli.gateway_client')",
+      "gc.connect_gateway = lambda endpoint: _Client()",
+      "sys.modules['hermes_cli.gateway_runtime'] = rt",
+      "sys.modules['hermes_cli.gateway_client'] = gc",
+      "target, request = sys.argv[1], sys.argv[2]",
+      "sys.argv = [target, request, sys.argv[3]]",
+      "runpy.run_path(target, run_name='__main__')",
+    ].join("\n"),
+    "utf8",
+  );
+  const result = await run(
+    python,
+    ["-I", "-X", "utf8", launcher, script, requestPath, responsePath, scenarioPath, callsPath],
+    {
+      env: {
+        ...process.env,
+        HERMES_HOME: home,
+        HERMES_AGENT_ROOT: path.join(home, "hermes-agent"),
+        PYTHONIOENCODING: "utf-8",
+        PYTHONUTF8: "1",
+      },
+      timeoutMs: 60_000,
+    },
+  );
+  assert.equal(result.code, 0, result.stderr || result.stdout);
+  const calls = fs.existsSync(callsPath)
+    ? fs
+        .readFileSync(callsPath, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { method: string; params: Record<string, unknown> })
+    : [];
+  return { response: JSON.parse(fs.readFileSync(responsePath, "utf8")) as Record<string, unknown>, calls };
+};
+
+test("session_info reports the requested and the wire reasoning level from the gateway", async (t) => {
+  const { home, available } = await makeBridgeHome(t);
+  if (!available) return;
+
+  const { response } = await runBridgeWithGatewayScenario(
+    t,
+    home,
+    { op: "session_info", sessionId: "sess-effort" },
+    {
+      resume: [{}],
+      sessionInfo: {
+        model: "deepseek-v4.1-flash",
+        provider: "opencode-go",
+        reasoning_effort: "ultra",
+        reasoning_effort_wire: "xhigh",
+      },
+    },
+  );
+  assert.equal(response.ok, true, JSON.stringify(response));
+  const info = response.result as { reasoningEffort?: string; reasoningEffortWire?: string };
+  assert.equal(info.reasoningEffort, "ultra");
+  assert.equal(info.reasoningEffortWire, "xhigh");
+});
+
+test("interrupt_session stops a running gateway turn only after it goes idle", async (t) => {
+  const { home, available } = await makeBridgeHome(t);
+  if (!available) return;
+
+  const { response, calls } = await runBridgeWithGatewayScenario(
+    t,
+    home,
+    { op: "interrupt_session", sessionId: "sess-running" },
+    {
+      resume: [
+        { running: true, execution_generation: 7, subscription_id: "sub-1" },
+        { running: false, execution_generation: 7, subscription_id: "sub-2" },
+      ],
+      interrupt: { execution_state: "idle" },
+    },
+  );
+
+  assert.equal(response.ok, true, JSON.stringify(response));
+  const result = response.result as InterruptSessionResult;
+  assert.equal(result.gateway, "online");
+  assert.equal(result.interrupted, true);
+  assert.equal(result.idle, true);
+  assert.equal(result.reason, "interrupted");
+  const interrupt = calls.find((call) => call.method === "session.interrupt");
+  assert.equal(interrupt?.params.execution_generation, 7, "the interrupt names the generation it stopped");
+  assert.equal(calls.some((call) => call.method === "session.detach"), true, "the probe detaches its subscription");
+});
+
+test("interrupt_session treats an idle or unknown session as nothing to stop", async (t) => {
+  const { home, available } = await makeBridgeHome(t);
+  if (!available) return;
+
+  const idle = await runBridgeWithGatewayScenario(
+    t,
+    home,
+    { op: "interrupt_session", sessionId: "sess-idle" },
+    { resume: [{ running: false, execution_generation: 1, subscription_id: "sub-idle" }] },
+  );
+  assert.equal(idle.response.ok, true, JSON.stringify(idle.response));
+  const idleResult = idle.response.result as InterruptSessionResult;
+  assert.equal(idleResult.interrupted, false);
+  assert.equal(idleResult.idle, true);
+  assert.equal(idle.calls.some((call) => call.method === "session.interrupt"), false, "an idle session is not interrupted");
+
+  const missing = await runBridgeWithGatewayScenario(
+    t,
+    home,
+    { op: "interrupt_session", sessionId: "sess-missing" },
+    { resume: ["not_found"] },
+  );
+  const missingResult = missing.response.result as InterruptSessionResult;
+  assert.equal(missingResult.gateway, "online");
+  assert.equal(missingResult.idle, true, "a session the gateway has no live route for is not running");
+});
+
+test("interrupt_session reports a gateway that refused the interrupt as not idle", async (t) => {
+  const { home, available } = await makeBridgeHome(t);
+  if (!available) return;
+
+  const { response } = await runBridgeWithGatewayScenario(
+    t,
+    home,
+    { op: "interrupt_session", sessionId: "sess-refused" },
+    {
+      resume: [{ running: true, execution_generation: 3, subscription_id: "sub-3" }],
+      interrupt: "stale_generation",
+    },
+  );
+  assert.equal(response.ok, true, JSON.stringify(response));
+  const result = response.result as InterruptSessionResult;
+  assert.equal(result.gateway, "online");
+  assert.equal(result.interrupted, false);
+  assert.equal(result.idle, false, "a refused interrupt leaves the turn running");
+  assert.equal(result.reason, "stale_generation");
+});
+
+test("interrupt_session treats a missing gateway as unavailable and safe to revert", async (t) => {
+  const { home, available } = await makeBridgeHome(t);
+  if (!available) return;
+
+  // With no runtime descriptor under this throwaway home, the gateway cannot be attached.
+  const result = await runBridge<InterruptSessionResult>({ op: "interrupt_session", sessionId: "sess-no-gateway" });
+  assert.equal(result.gateway, "unavailable", JSON.stringify(result));
+  assert.equal(result.idle, true);
+});
 
 test("gateway subagent children do not suppress the message cursor", async (t) => {
   const { home, available } = await makeBridgeHome(t);

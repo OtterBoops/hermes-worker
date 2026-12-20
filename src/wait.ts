@@ -25,6 +25,13 @@ const PROBE_TIMEOUT_MS = 600;
 const PROBE_BUDGET_MS = 700;
 /** The dispatcher publishes the record before it hands out waitCommand, so an absent one is a dead run. */
 const MISSING_RECORD_GRACE_MS = 3_000;
+/** How long the tail may stay silent before the wait CLI says the run is still alive. */
+const DEFAULT_HEARTBEAT_MS = 30_000;
+
+const heartbeatInterval = (): number => {
+  const raw = Number(process.env.HERMES_WAIT_HEARTBEAT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_HEARTBEAT_MS;
+};
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -39,6 +46,11 @@ export class LogTail {
   private out: NodeJS.WriteStream | null = null;
 
   constructor(private readonly file: string) {}
+
+  /** Bytes consumed so far: the wait CLI uses growth to decide a silence heartbeat is due. */
+  get bytesRead(): number {
+    return this.offset;
+  }
 
   /** Writes whatever is new to `out`; a missing log is simply nothing to tail yet. */
   pump(out: NodeJS.WriteStream): void {
@@ -482,11 +494,20 @@ const main = async (): Promise<void> => {
 
   const tail = new LogTail(runLogPath(runId));
   const deadline = Date.now() + MAX_WAIT_MS;
+  const heartbeatMs = heartbeatInterval();
+  const waitStartedAt = Date.now();
+  let lastGrowthAt = waitStartedAt;
+  let lastHeartbeatAt = waitStartedAt;
   let missingSince: number | null = null;
 
   for (;;) {
     const state = readRunState(runId);
+    const beforePump = tail.bytesRead;
     tail.pump(process.stdout);
+    if (tail.bytesRead > beforePump) {
+      lastGrowthAt = Date.now();
+      lastHeartbeatAt = Date.now();
+    }
 
     if (state?.status === "completed") {
       // The dispatch closes the stream before publishing, so one final drain has everything.
@@ -541,6 +562,17 @@ const main = async (): Promise<void> => {
       );
       process.exitCode = 1;
       return;
+    }
+
+    // A long reasoning turn writes no tool lines: without a heartbeat a healthy run is
+    // indistinguishable from a wedged one. Throttled, and only while the log is actually silent.
+    const now = Date.now();
+    if (state && now - lastGrowthAt >= heartbeatMs && now - lastHeartbeatAt >= heartbeatMs) {
+      const since = typeof state.startedAt === "number" ? now - state.startedAt : now - waitStartedAt;
+      process.stdout.write(
+        `[Hermes Worker] still running, ${Math.max(0, Math.round(since / 1000))}s elapsed, no new log output.\n`,
+      );
+      lastHeartbeatAt = now;
     }
 
     await sleep(POLL_MS);

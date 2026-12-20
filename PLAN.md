@@ -49,7 +49,7 @@ Paths are resolved at runtime in `src/hermes-paths.ts`; no host-specific absolut
    - The gateway only admits its own surface labels (`cli`, `tui`, `gui`, `acp`, `tool`, `oneshot`). `--source antigravity` is refused; `hermes-worker` passes `--source gui` (`gui` maps to the `desktop` platform so dispatches appear under the Desktop umbrella). `--source tool` is avoided because it hides sessions from Desktop.
    - Create-mode arguments from `buildChatArgs`:
      ```text
-     [--usage-file <path>] chat --query-file <tempPromptFile> --format stream-json --in <repoRoot> -c <sessionName> --create-if-missing --yolo --source gui --provider opencode-go --model <model> --reasoning <reasoning> [--skills <list>]
+     [--usage-file <path>] chat --query-file <tempPromptFile> --format stream-json --in <repoRoot> -c "<sessionName> #<runId>" --create-if-missing --yolo --source gui --provider opencode-go --model <model> --reasoning <reasoning> [--skills <list>]
      ```
      Resume-mode arguments use `--resume <sessionId>` and omit `--in`, model, provider, reasoning, and skills because a resumed session already owns them.
    - `--run-budget` is not passed: the gateway CLI rejects it. The `execHermes` process timeout is the budget a dispatch gets.
@@ -235,7 +235,7 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
    - A `running` answer includes `waitCommand`; the wait CLI tails the log live, then prints a telemetry table, one `<<<HERMES_DISPATCH_COMPLETE:<runId>>>` or `<<<HERMES_DISPATCH_FAILED:<runId>>>` sentinel, and the result summary/message.
 7. **`manageWorktree`**:
    - `discard` reverts the checkout to the tree the run started from, scoped to the run's own changes.
-   - `cancel` kills the live run's process tree, waits for quiescence, settles the run state, then reverts the same way.
+   - `cancel` kills the live run's process tree, waits for quiescence, settles the run state, interrupts the run's Hermes Gateway session (`session.interrupt`, waiting for the session to go idle) and then reverts the same way. If the Gateway is reachable but the session does not go idle, cancel fails without touching the checkout.
    - `apply` is legacy-only for snapshot runs and refuses with an explanation; legacy `.worktrees/agy-*` records can still be applied or discarded through the same handle.
 8. **`pruneOrphanWorktrees`**:
    - Sweeps legacy `<repo>/.worktrees/agy-*` directories not owned by a running run, then prunes git worktree records. Running runs' worktrees and branches are left untouched.

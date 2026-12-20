@@ -14,6 +14,7 @@ import {
   DEFAULT_MODEL,
   DEFAULT_REASONING,
   buildChatArgs,
+  clampedReasoningWarning,
   captureWorkingTreeSnapshot,
   diffTreeSnapshots,
   dispatchHermesTask,
@@ -32,6 +33,7 @@ import {
   runMetadata,
   runVerifyCommand,
   sandboxedGitEnv,
+  uniqueSessionTitle,
   verificationRetryPrompt,
   workspaceDeltaPrompt,
 } from "../src/hermes-cli.js";
@@ -401,6 +403,8 @@ interface StubOptions {
   emitToolCalls?: boolean;
   /** Leaves a detached grandchild holding the inherited stream pipes, which keeps 'close' away. */
   leakStdoutMs?: number;
+  /** Extra stderr text written after the Session line (retries, warnings). */
+  stderrText?: string;
   /** Rewrites a hook before restoring its mtime: only the content changes. */
   mutateHook?: boolean;
   /** Appends an alias to the repository's .git/config. */
@@ -428,6 +432,7 @@ const chatStub = (options: StubOptions): string =>
     'import path from "node:path";',
     'import { spawn } from "node:child_process";',
     `const SESSION_ID = ${JSON.stringify(options.sessionId)};`,
+    `const STDERR_TEXT = ${JSON.stringify(options.stderrText ?? "")};`,
     `const WRITE_USAGE = ${JSON.stringify(options.writeUsage ?? null)};`,
     `const SLEEP_MS = ${options.sleepMs ?? 0};`,
     `const EMIT_TOOL_CALLS = ${options.emitToolCalls === true};`,
@@ -464,6 +469,7 @@ const chatStub = (options: StubOptions): string =>
     '  fs.writeFileSync(path.join(process.cwd(), "auto-applied.ts"), "export const autoApplied = true;\\n");',
     "}",
     'process.stderr.write("Session: " + SESSION_ID + "\\n");',
+    'if (STDERR_TEXT) process.stderr.write(STDERR_TEXT);',
     "// A detached grandchild inherits the pipe handles: 'close' on this child can never fire.",
     "if (LEAK_MS > 0) {",
     '  const leaked = spawn(process.execPath, ["-e", "setTimeout(() => {}, " + LEAK_MS + ")"], {',
@@ -545,6 +551,7 @@ const makeDispatchRepo = async (
     sleepMs?: number;
     emitToolCalls?: boolean;
     leakStdoutMs?: number;
+    stderrText?: string;
     mutateHook?: boolean;
     mutateGitConfig?: boolean;
     swapHooksDir?: boolean;
@@ -584,6 +591,7 @@ const makeDispatchRepo = async (
       sleepMs: options.sleepMs,
       emitToolCalls: options.emitToolCalls,
       leakStdoutMs: options.leakStdoutMs,
+      stderrText: options.stderrText,
       mutateHook: options.mutateHook,
       mutateGitConfig: options.mutateGitConfig,
       swapHooksDir: options.swapHooksDir,
@@ -1169,6 +1177,15 @@ test("a create-mode dispatch defaults the model and reasoning", () => {
   assert.equal(args[0], "chat", "with no ledger flag the subcommand leads");
 });
 
+test("uniqueSessionTitle makes a create-mode title unique and stays inside the gateway limit", () => {
+  const title = uniqueSessionTitle("[AGY] test", "20261220000824-sw0a");
+  assert.equal(title, "[AGY] test #20261220000824-sw0a");
+  assert.notEqual(uniqueSessionTitle("[AGY] test", "run-a"), uniqueSessionTitle("[AGY] test", "run-b"));
+  const long = uniqueSessionTitle("x".repeat(200), "run-a");
+  assert.ok(long.length <= 100, `title was ${long.length} chars`);
+  assert.ok(long.endsWith(" #run-a"));
+});
+
 test("a resume-mode dispatch carries only what a resumed session can still accept", () => {
   const args = buildChatArgs({
     promptFile: "p.txt",
@@ -1341,6 +1358,7 @@ test("newSession ignores the remembered binding and creates a fresh session", as
     cwd: repo,
     prompt: "Create turn-1.ts.",
     conversationId,
+    sessionName: "[AGY] shared title",
     runId: `new1-${stamp}`,
     fastWaitSeconds: 120,
   })) as DispatchResult;
@@ -1351,16 +1369,24 @@ test("newSession ignores the remembered binding and creates a fresh session", as
     prompt: "Start over and create turn-2.ts.",
     conversationId,
     newSession: true,
+    sessionName: "[AGY] shared title",
     runId: `new2-${stamp}`,
     fastWaitSeconds: 120,
   })) as DispatchResult;
   assert.equal(second.success, true, second.message);
 
+  const firstArgv = readStubCalls(callsPath)[0].argv;
   const freshArgv = readStubCalls(callsPath)[1].argv;
   assert.equal(freshArgv.includes("--resume"), false, "a fresh session must not resume the old one");
   assert.equal(freshArgv.includes("--create-if-missing"), true);
   assert.equal(freshArgv.includes("--model"), true, "a created session is pinned to the model again");
   assert.equal(freshArgv.includes("-c"), true, "a created session is named");
+  assert.notEqual(
+    flagOf(freshArgv, "-c"),
+    flagOf(firstArgv, "-c"),
+    "the same sessionName must not resolve to the session the previous run created",
+  );
+  assert.ok(String(flagOf(freshArgv, "-c")).endsWith(`#new2-${stamp}`), String(flagOf(freshArgv, "-c")));
 
   // The binding is replaced by the fresh session, not left pointing at the abandoned one. With the
   // old record ignored, the new conversation starts at this dispatch's own baseline.
@@ -1409,7 +1435,8 @@ test("a session at the compaction budget rotates into a fresh one with a handoff
   assert.equal(argv.includes("--create-if-missing"), true, "a fresh session is created");
   const name = flagOf(argv, "-c");
   assert.ok(name, "a created session needs a name");
-  assert.match(name as string, /\(cont\. 1\)$/, "the rotated session needs a name no earlier turn used");
+  assert.match(name as string, /\(cont\. 1\) #/, "the rotated session needs a name no earlier turn used");
+  assert.ok((name as string).endsWith(`#${runId}`), `a fresh create title is unique to the run: ${name}`);
 
   const prompt = readStubCalls(callsPath)[0].prompt ?? "";
   assert.equal(prompt.startsWith("[PRIOR SESSION HANDOFF]"), true, `got:\n${prompt.slice(0, 400)}`);
@@ -2263,6 +2290,93 @@ test("pruneOrphanWorktrees sweeps the repository root when called from a subdire
 test("pruneOrphanWorktrees is a no-op on a repository that never dispatched", async (t) => {
   const { repo } = await makeRepo(t);
   assert.equal(await pruneOrphanWorktrees(repo), 0);
+});
+
+test("a created session is named with the run id so a reused name cannot attach to an old session", async (t) => {
+  const runId = `title-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, callsPath } = await makeDispatchRepo(t);
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts.",
+    sessionName: "[AGY] same name",
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+  assert.equal(result.success, true, result.message);
+  assert.equal(result.sessionName, "[AGY] same name", "the caller-facing name stays unchanged");
+  const argv = readStubCalls(callsPath)[0].argv;
+  assert.equal(flagOf(argv, "-c"), `[AGY] same name #${runId}`);
+});
+
+test("the run log records a start line and forwards stderr without the session framing", async (t) => {
+  const runId = `loglines-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, {
+    sleepMs: 900,
+    stderrText: "WARN retrying after 429\nWARN retrying after 429\n",
+  });
+  t.after(() => clearRunState(runId));
+
+  const outcome = await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts.",
+    reasoning: "high",
+    runId,
+    fastWaitSeconds: 0.2,
+  });
+  assert.ok("waitCommand" in outcome);
+  for (let attempt = 0; attempt < 100 && readRunState(runId)?.status !== "completed"; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const log = fs.readFileSync(runLogPath(runId), "utf8");
+  assert.match(log, /^\[Hermes:Start\] model=.* reasoning=high session=sess-auto-apply$/m);
+  assert.match(log, /^\[Hermes:Stderr\] WARN retrying after 429$/m);
+  assert.equal((log.match(/WARN retrying after 429/g) ?? []).length, 1, "a repeated stderr line collapses");
+  assert.equal(/\[Hermes:Stderr\] Session:/.test(log), false, "the session line is framing, not stderr");
+});
+
+test("a clamped reasoning level is warned about in the log and the dispatch warning", async (t) => {
+  const runId = `clamp-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, { sleepMs: 900 });
+  t.after(() => clearRunState(runId));
+
+  const outcome = await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts.",
+    reasoning: "ultra",
+    resumeSessionId: "sess-clamped",
+    sessionProbe: async (sessionId) => ({
+      reasoning: null,
+      model: DEFAULT_MODEL,
+      provider: "opencode-go",
+      fallbackActive: false,
+      known: true,
+      tipSessionId: sessionId,
+      compactionCount: 0,
+      compactionSummary: null,
+      lastAssistantSummary: null,
+      reasoningEffort: "ultra",
+      reasoningEffortWire: "xhigh",
+    }),
+    runId,
+    fastWaitSeconds: 0.2,
+  });
+  assert.ok("waitCommand" in outcome);
+  for (let attempt = 0; attempt < 100 && readRunState(runId)?.status !== "completed"; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const settled = readRunState(runId)?.result as { warning?: string } | undefined;
+  assert.match(settled?.warning ?? "", /reasoning 'ultra' is sent as 'xhigh'/);
+  const log = fs.readFileSync(runLogPath(runId), "utf8");
+  assert.match(log, /^\[Hermes:Warn\] reasoning 'ultra' is sent as 'xhigh'/m);
+});
+
+test("clampedReasoningWarning only fires when the provider changed the level", () => {
+  assert.equal(clampedReasoningWarning("high", { model: "m", provider: "p", reasoningEffortWire: "high" }), null);
+  assert.equal(clampedReasoningWarning("ultra", { model: "m", provider: "p", reasoningEffortWire: null }), null);
+  assert.equal(
+    clampedReasoningWarning("ultra", { model: "m", provider: "p", reasoningEffortWire: "xhigh" }),
+    "reasoning 'ultra' is sent as 'xhigh' on m (p): the provider clamps the requested level.",
+  );
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -3522,7 +3636,7 @@ test("formatStreamLine renders each event type as one readable line", () => {
   const exec = formatStreamLine(
     JSON.stringify({ type: "tool_use", name: "terminal", input: { command: "pnpm test 2>&1" } }),
   );
-  assert.deepEqual(exec, ["[Hermes:Tool] terminal (pnpm test 2>&1)", "[Hermes:Exec] pnpm test 2>&1"]);
+  assert.deepEqual(exec, ["[Hermes:Exec] pnpm test 2>&1"]);
 
   const result = formatStreamLine(
     JSON.stringify({

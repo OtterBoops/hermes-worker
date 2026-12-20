@@ -109,7 +109,11 @@ server.registerTool(
       reasoning: z
         .string()
         .optional()
-        .describe("Reasoning effort (none|minimal|low|medium|high). Defaults to high."),
+        .describe(
+          "Reasoning effort (none|minimal|low|medium|high|xhigh|max|ultra). Defaults to high. A " +
+            "level the active provider does not support is clamped and a [Hermes:Warn] line names " +
+            "the effective level in the run log and the dispatch warning.",
+        ),
       skills: z.array(z.string()).optional().describe("Skills to preload when the session is created."),
       timeoutSeconds: z
         .number()
@@ -179,7 +183,8 @@ server.registerTool(
       "`agy-<runId>`). discard reverts the checkout to the tree the run started from: files the run " +
       "added are deleted and files it modified or deleted are restored, scoped to that run's own " +
       "changes so unrelated edits survive. cancel is the only action that interrupts a running " +
-      "dispatch: it kills the run's process tree, settles the run state so no waiter hangs, then " +
+      "dispatch: it kills the run's process tree, settles the run state so no waiter hangs, asks " +
+      "the Hermes Gateway to interrupt the run's session turn and waits for it to go idle, then " +
       "reverts the checkout the same way. apply is legacy only — a snapshot run is already in the " +
       "caller's checkout, so it refuses with that explanation. A run recorded by an older worker " +
       "that still created a .worktrees/agy-* branch can be applied or discarded through the same " +

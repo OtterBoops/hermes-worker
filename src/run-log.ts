@@ -49,22 +49,39 @@ const clip = (value: string, limit: number): string => {
 };
 
 /**
- * Text of a tool_result payload: a bare string, a block array, or an object carrying a known text
- * field. Recursion keeps the block-array shape working for whatever `??` fallback was picked.
+ * Text of a tool_result payload: a bare string, a JSON-encoded envelope, a block array, or an object
+ * carrying a known text field. A JSON envelope like `{"output": "...", "exit_code": 0}` is unwrapped
+ * first so the clip budget is spent on content, not wrapper syntax.
  */
-const textOfContent = (content: unknown): string => {
-  if (typeof content === "string") return content;
+const textOfContent = (content: unknown, depth = 0): string => {
+  if (typeof content === "string") {
+    const trimmed = content.trim();
+    if (depth < 2 && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object") {
+          const inner = textOfContent(parsed, depth + 1);
+          if (inner) return inner;
+        } else if (typeof parsed === "string" && parsed.trim()) {
+          return parsed;
+        }
+      } catch {
+        // Not JSON after all: the raw string is the payload.
+      }
+    }
+    return content;
+  }
   if (Array.isArray(content)) {
     return content
-      .map((part) => textOfContent(part))
+      .map((part) => textOfContent(part, depth))
       .filter(Boolean)
       .join(" ");
   }
   if (!content || typeof content !== "object") return "";
   const record = content as Record<string, unknown>;
-  for (const key of ["text", "output", "result", "stdout", "stderr"]) {
+  for (const key of ["text", "output", "result", "stdout", "stderr", "content"]) {
     const value = record[key];
-    if (typeof value === "string" && value.trim()) return value;
+    if (typeof value === "string" && value.trim()) return textOfContent(value, depth + 1);
   }
   return "";
 };
@@ -106,7 +123,7 @@ const firstPresent = (record: Record<string, unknown>, keys: string[]): unknown 
 /** What the walk saw besides its lines, so a caller can correlate a result back to its tool. */
 interface Trace {
   uses: { id: string; name: string }[];
-  results: { id: string; line: number }[];
+  results: { id: string; name?: string; line: number }[];
 }
 
 const newTrace = (): Trace => ({ uses: [], results: [] });
@@ -122,22 +139,32 @@ const walk = (node: unknown, lines: string[], depth = 0, trace?: Trace): void =>
 
   if (type === "tool_use") {
     const name = String(record.name ?? "tool");
-    const summary = summariseInput(record.input);
-    lines.push(`[Hermes:Tool] ${name}${summary ? ` (${summary})` : ""}`);
-    if (trace && record.id !== undefined && record.id !== null) {
-      trace.uses.push({ id: String(record.id), name });
+    // Hermes stream-json names the call `tool_call_id`; Anthropic-style events use `id`.
+    const toolId = record.tool_call_id ?? record.id;
+    if (trace && toolId !== undefined && toolId !== null) {
+      trace.uses.push({ id: String(toolId), name });
     }
-    if (EXEC_TOOLS.has(name)) {
-      const command = commandOfInput(record.input);
-      if (command) lines.push(`[Hermes:Exec] ${command}`);
+    const command = EXEC_TOOLS.has(name) ? commandOfInput(record.input) : null;
+    if (command) {
+      // One line per command: the Exec line already names the tool and its argument.
+      lines.push(`[Hermes:Exec] ${command}`);
+    } else {
+      const summary = summariseInput(record.input);
+      lines.push(`[Hermes:Tool] ${name}${summary ? ` (${summary})` : ""}`);
     }
   } else if (type === "tool_result") {
-    const id = String(record.tool_use_id ?? record.name ?? "result");
+    const refId = record.tool_use_id ?? record.tool_call_id;
+    const resultName = typeof record.name === "string" && record.name.trim() ? record.name.trim() : undefined;
+    const id = String(refId ?? resultName ?? "result");
     // A tool_result carries its payload under any of these depending on the tool's transport.
     const raw = firstPresent(record, ["content", "output", "result", "text"]);
     const output = clip(textOfContent(raw), TEXT_LIMIT);
-    if (trace && record.tool_use_id !== undefined && record.tool_use_id !== null) {
-      trace.results.push({ id, line: lines.length });
+    if (trace) {
+      trace.results.push({
+        id: refId !== undefined && refId !== null ? String(refId) : "",
+        ...(resultName === undefined ? {} : { name: resultName }),
+        line: lines.length,
+      });
     }
     lines.push(`[Hermes:Result] ${id}${output ? ` -> ${output}` : ""}`);
   } else if (type === "text" && typeof record.text === "string" && record.text.trim()) {
@@ -217,7 +244,8 @@ export const createStreamFormatter = (): ((line: string) => string[]) => {
       walk(event, body, 0, trace);
       for (const use of trace.uses) remember(use.id, use.name);
       for (const result of trace.results) {
-        const name = names.get(result.id);
+        // Hermes results carry the tool name themselves when there is no id to correlate.
+        const name = (result.id ? names.get(result.id) : undefined) ?? result.name;
         if (name !== undefined && NOISY_RESULT_TOOLS.has(name)) body[result.line] = "";
       }
     } catch {
