@@ -158,6 +158,7 @@ export const readTokens = (raw: unknown): Telemetry["tokens"] => {
 interface ResultShape {
   success?: unknown;
   timedOut?: unknown;
+  cancelled?: unknown;
   durationMs?: unknown;
   toolEvents?: unknown;
   tokens?: unknown;
@@ -455,9 +456,9 @@ const finish = async (runId: string, state: RunState): Promise<void> => {
     process.stdout.write(`${defuseSentinels(result.message.trim())}\n`);
   }
 
-  // Awaited, not fire-and-forget: the process exits as soon as this returns, and a pending rm
-  // would leave the log and the state file behind.
-  await clearRunState(runId).catch(() => undefined);
+  // A cancelled run's record is the only copy of the baseline tree and session id a cancel retries
+  // from: the canceler owns that record's lifetime, not the waiter.
+  if (result?.cancelled !== true) await clearRunState(runId).catch(() => undefined);
   // Derived from the same verdict the sentinel carries: two derivations let the exit code contradict it.
   process.exitCode = telemetry.status === "SUCCESS" ? 0 : 1;
 };
@@ -545,9 +546,9 @@ const main = async (): Promise<void> => {
       tail.close();
       await emitTelemetry(buildTelemetry(runId, verdict.abandoned));
       process.stdout.write(`${formatFailedSentinel(runId)}\n`);
-      // The record still names the worktree holding the work, so it is deliberately not cleared.
+      // The record still names the checkout holding the work, so it is deliberately not cleared.
       process.stderr.write(
-        `wait: run '${runId}' was abandoned by dead worker pid ${verdict.abandoned.workerPid}; check the worktree and the run log.\n`,
+        `wait: run '${runId}' was abandoned by dead worker pid ${verdict.abandoned.workerPid}; check the checkout and the run log.\n`,
       );
       process.exitCode = 1;
       return;
@@ -558,7 +559,7 @@ const main = async (): Promise<void> => {
       await emitTelemetry(buildTelemetry(runId, state));
       process.stdout.write(`${formatFailedSentinel(runId)}\n`);
       process.stderr.write(
-        `wait: run '${runId}' was still running after 2h. The runner may have died; check the worktree.\n`,
+        `wait: run '${runId}' was still running after 2h. The runner may have died; check the checkout.\n`,
       );
       process.exitCode = 1;
       return;

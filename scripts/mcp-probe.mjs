@@ -86,9 +86,10 @@ console.log("diagnose:", diagnosis.records?.length ?? 0, "records", diagnosis.co
 
 const rejected = await call(6, "tools/call", {
   name: "hermes_worktree_action",
-  arguments: { action: "apply", cwd: process.argv[3], worktreeBranch: "hermes/agy-none" },
+  arguments: { action: "discard", cwd: process.argv[3], runHandle: "agy-none" },
 });
-console.log("worktree guard:", rejected.result?.isError === true, JSON.parse(rejected.result?.content?.[0]?.text ?? "{}").success);
+const guardBody = JSON.parse(rejected.result?.content?.[0]?.text ?? "{}");
+console.log("worktree guard:", rejected.result?.isError === true, guardBody.success);
 
 clearTimeout(timeout);
 send({ jsonrpc: "2.0", id: 7, method: "shutdown" });

@@ -964,12 +964,27 @@ def _clip_reason(value):
     return re.sub(r"\s+", " ", str(value or "")).strip()[:160]
 
 
+def _is_not_found(exc):
+    """A missing gateway route is spelled many ways; all of them mean nothing is running."""
+    code = getattr(exc, "code", None)
+    if code is not None:
+        code_text = str(code).strip().lower()
+        if code_text and re.search(r"\bnot[_ ]?found\b", code_text):
+            return True
+    message = str(exc or "").strip().lower()
+    if not message:
+        return False
+    # RPCError(code='not_found', ...), 'rpc error: not_found: ...', or prose saying not found.
+    return bool(re.search(r"\bnot[_ ]?found\b", message))
+
+
 def op_interrupt_session(request):
     """Interrupt the running Gateway turn of one session and wait for it to go idle."""
     session_id = request.get("sessionId")
     if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("sessionId is required")
     result = {"sessionId": session_id, "gateway": "unavailable", "interrupted": False, "idle": True, "reason": ""}
+    attached = False
     try:
         import asyncio
         import time
@@ -979,19 +994,22 @@ def op_interrupt_session(request):
         discovery = discover_gateway_endpoint(get_hermes_home(), timeout=0.6)
         if not (attachable(discovery) and discovery.endpoint is not None):
             return result
+        # From here the Gateway is reachable: a later failure must not be reported as idle, or the
+        # caller would revert a checkout underneath a turn that may still be running.
+        attached = True
 
         async def _interrupt():
             out = {"sessionId": session_id, "gateway": "online", "interrupted": False, "idle": False, "reason": ""}
             async with connect_gateway(discovery.endpoint) as client:
-                subscription = None
+                subscriptions = []
 
                 async def _resume():
-                    nonlocal subscription
                     snap = await client.rpc("session.resume", session_id=session_id, omit_messages=True)
                     if isinstance(snap, dict):
                         sub = snap.get("subscription_id")
-                        if isinstance(sub, str) and sub:
-                            subscription = sub
+                        if isinstance(sub, str) and sub and sub not in subscriptions:
+                            # Every resume mints a subscription: keep them all so none is orphaned.
+                            subscriptions.append(sub)
                         return snap
                     return {}
 
@@ -1019,6 +1037,8 @@ def op_interrupt_session(request):
                             snap = await _resume()
                         except Exception as exc:
                             out["reason"] = _clip_reason(exc)
+                            if _is_not_found(exc):
+                                out["idle"] = True
                             return out
                         if not snap.get("running"):
                             out["idle"] = True
@@ -1028,12 +1048,12 @@ def op_interrupt_session(request):
                     return out
                 except Exception as exc:
                     out["reason"] = _clip_reason(exc)
-                    if str(exc) == "not_found":
+                    if _is_not_found(exc):
                         # No live route: nothing is executing in the gateway for it.
                         out["idle"] = True
                     return out
                 finally:
-                    if isinstance(subscription, str) and subscription:
+                    for subscription in subscriptions:
                         try:
                             await client.rpc(
                                 "session.detach", session_id=session_id, subscription_id=subscription
@@ -1044,6 +1064,9 @@ def op_interrupt_session(request):
         return asyncio.run(asyncio.wait_for(_interrupt(), timeout=12.0))
     except Exception as exc:
         result["reason"] = _clip_reason("{}: {}".format(type(exc).__name__, exc))
+        if attached:
+            result["gateway"] = "online"
+            result["idle"] = False
         return result
 
 
@@ -1276,7 +1299,9 @@ export interface InterruptSessionResult {
 /**
  * Interrupts the Gateway turn for a session, waiting (bounded) for it to go idle. An unreachable
  * Gateway is reported as `gateway: "unavailable"` with `idle: true` so a cancel on a machine without
- * a gateway proceeds; a reachable Gateway whose session will not stop answers `idle: false`.
+ * a gateway proceeds; a reachable Gateway whose session will not stop answers `idle: false`. A
+ * bridge timeout or failure fails closed (`idle: false`): it must not masquerade as idle and let a
+ * checkout revert underneath a turn that may still be running.
  */
 export const interruptHermesSession = async (sessionId: string): Promise<InterruptSessionResult> => {
   try {
@@ -1286,7 +1311,7 @@ export const interruptHermesSession = async (sessionId: string): Promise<Interru
     );
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    return { sessionId, gateway: "unavailable", interrupted: false, idle: true, reason: reason.slice(0, 160) };
+    return { sessionId, gateway: "unavailable", interrupted: false, idle: false, reason: reason.slice(0, 160) };
   }
 };
 

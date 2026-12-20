@@ -62,8 +62,6 @@ const textOfContent = (content: unknown, depth = 0): string => {
         if (parsed && typeof parsed === "object") {
           const inner = textOfContent(parsed, depth + 1);
           if (inner) return inner;
-        } else if (typeof parsed === "string" && parsed.trim()) {
-          return parsed;
         }
       } catch {
         // Not JSON after all: the raw string is the payload.

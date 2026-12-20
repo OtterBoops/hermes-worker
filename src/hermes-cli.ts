@@ -33,7 +33,6 @@ import {
   clearRunState,
   isPidAlive,
   isRunAbandoned,
-  listActiveRuns,
   pruneStaleRuns,
   readConversationSession,
   readRunState,
@@ -177,9 +176,6 @@ export interface RunningDispatchResult {
 export type DispatchOutcome = DispatchResult | RunningDispatchResult;
 
 const MAX_DIFF_CHARS = 400_000;
-const BRANCH_PATTERN = /^hermes\/agy-[A-Za-z0-9_-]+$/;
-/** `Skipped patch 'x'` is git's refusal and always starts a line; a filename may contain the words. */
-const SKIPPED_PATCH = /^\s*Skipped patch/m;
 /** `.env` itself is secret, `.env.example` is the documented template. */
 const ENV_TEMPLATE = /^\.env\.(example|template)$/i;
 
@@ -198,9 +194,12 @@ const MAX_SESSION_TITLE_LENGTH = 100;
  * other's session.
  */
 export const uniqueSessionTitle = (base: string, runId: string): string => {
-  const suffix = ` #${runId}`;
-  const room = Math.max(1, MAX_SESSION_TITLE_LENGTH - suffix.length);
-  return `${base.replace(/\s+/g, " ").trim().slice(0, room).trimEnd()}${suffix}`;
+  const flat = base.replace(/\s+/g, " ").trim();
+  const suffix = flat ? ` #${runId}` : `#${runId}`;
+  if (!flat) return suffix.slice(0, MAX_SESSION_TITLE_LENGTH);
+  const room = MAX_SESSION_TITLE_LENGTH - suffix.length;
+  if (room < 1) return suffix.trimStart().slice(0, MAX_SESSION_TITLE_LENGTH);
+  return `${flat.slice(0, room).trimEnd()}${suffix}`;
 };
 
 const makeRunId = (): string => {
@@ -294,31 +293,6 @@ const isInsidePath = (root: string, target: string): boolean => {
   return normalTarget === normalRoot || normalTarget.startsWith(normalRoot + path.sep);
 };
 
-interface WorktreeEntry {
-  path: string;
-  branch: string | null;
-  locked: boolean;
-}
-
-const listWorktrees = async (repoRoot: string): Promise<WorktreeEntry[]> => {
-  const result = await runGit(repoRoot, ["worktree", "list", "--porcelain"]);
-  if (!result.ok) return [];
-  const entries: WorktreeEntry[] = [];
-  let current: WorktreeEntry | null = null;
-  for (const line of result.stdout.split(/\r?\n/)) {
-    if (line.startsWith("worktree ")) {
-      if (current) entries.push(current);
-      current = { path: line.slice("worktree ".length).trim(), branch: null, locked: false };
-    } else if (line.startsWith("branch ") && current) {
-      current.branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
-    } else if (line === "locked" || line.startsWith("locked ")) {
-      if (current) current.locked = true;
-    }
-  }
-  if (current) entries.push(current);
-  return entries;
-};
-
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A cancellation is a terminal record written by another process, so it is read, not remembered. */
@@ -328,16 +302,12 @@ const isRunCancelled = (runId: string): boolean => {
   return Boolean(result && typeof result === "object" && (result as { cancelled?: unknown }).cancelled === true);
 };
 
-const REMOVE_MAX_RETRIES = 5;
-const REMOVE_RETRY_DELAY_MS = 200;
-const REMOVE_MAX_DELAY_MS = 2_000;
 const CHILD_EXIT_WAIT_ATTEMPTS = 20;
 const CHILD_EXIT_WAIT_MS = 100;
 
 /**
- * A live child keeps its worktree directory open, so a removal that races it fails EBUSY on Windows
- * until the process exits. Killing is not enough on its own: the caller must also wait, or the child
- * writes into a directory the next line deletes.
+ * Killing is not enough on its own: a child can still hold the checkout or publish another pid for
+ * a moment after the signal, so the caller waits for it to actually exit.
  */
 const stopChildProcess = async (pid: number | null | undefined): Promise<boolean> => {
   if (typeof pid !== "number" || !Number.isFinite(pid) || pid <= 0 || pid === process.pid) return false;
@@ -377,157 +347,6 @@ const quiesceRunChildren = async (runId: string): Promise<{ quiet: boolean; kill
   }
 
   return { quiet: false, killed };
-};
-
-/**
- * Windows keeps a directory handle open for a moment after the process that owned it exits, so a
- * single removal attempt fails EPERM/EBUSY and the directory leaks on disk. Retry with backoff.
- */
-const removeDirectory = async (
-  target: string,
-  options: { maxRetries?: number; retryDelay?: number } = {},
-): Promise<{ ok: boolean; error?: string }> => {
-  const maxRetries = options.maxRetries ?? REMOVE_MAX_RETRIES;
-  const retryDelay = options.retryDelay ?? REMOVE_RETRY_DELAY_MS;
-  let lastError: string | null = null;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    if (!fs.existsSync(target)) return { ok: true };
-    try {
-      // The backoff here is the whole strategy: a nested retry would multiply it by the attempt count.
-      await fsp.rm(target, { recursive: true, force: true, maxRetries: 0 });
-    } catch (error) {
-      lastError = errorMessage(error);
-    }
-    if (!fs.existsSync(target)) return { ok: true };
-    if (attempt < maxRetries) await sleep(Math.min(retryDelay * 2 ** attempt, REMOVE_MAX_DELAY_MS));
-  }
-
-  return { ok: false, error: lastError ?? `${target} could not be removed` };
-};
-
-/**
- * Removal is idempotent and reports only what it could not achieve: a locked worktree is unlocked
- * first, a directory git refuses to remove is swept from disk and pruned, and a branch git no
- * longer knows is tolerated. A path gone from disk with no registration left is a clean removal
- * however it got there, so git's refusal alone is never recorded as a failure.
- */
-const removeWorktree = async (
-  repoRoot: string,
-  worktreePath: string,
-  branch: string,
-): Promise<{ ok: boolean; error?: string }> => {
-  const errors: string[] = [];
-  const entry = (await listWorktrees(repoRoot)).find((candidate) => samePath(candidate.path, worktreePath));
-
-  if (entry?.locked) {
-    const unlocked = await runGit(repoRoot, ["worktree", "unlock", worktreePath]);
-    if (!unlocked.ok && !/not locked/i.test(unlocked.stderr)) {
-      errors.push(`git worktree unlock failed: ${(unlocked.stderr || unlocked.stdout).trim()}`);
-    }
-  }
-
-  // git validates the worktree's own `.git` file before removing anything, so a damaged or
-  // half-deleted worktree is refused with the directory left in place. Deleting it ourselves and
-  // pruning the admin record reaches the same end state, which is what actually matters here.
-  if (fs.existsSync(worktreePath)) {
-    await runGit(repoRoot, ["worktree", "remove", "--force", worktreePath]);
-  }
-  if (fs.existsSync(worktreePath)) {
-    const swept = await removeDirectory(worktreePath);
-    if (!swept.ok) errors.push(`could not delete ${worktreePath}: ${swept.error}`);
-  }
-
-  // Pruned before the branch: git refuses `branch -D` while a registration still points at it.
-  if (!fs.existsSync(worktreePath)) {
-    const stillRegistered = (await listWorktrees(repoRoot)).some((candidate) =>
-      samePath(candidate.path, worktreePath),
-    );
-    if (stillRegistered) {
-      await runGit(repoRoot, ["worktree", "prune"]);
-      const afterPrune = (await listWorktrees(repoRoot)).some((candidate) =>
-        samePath(candidate.path, worktreePath),
-      );
-      if (afterPrune) errors.push(`git worktree prune left ${worktreePath} registered`);
-    }
-  }
-
-  const deleted = await runGit(repoRoot, ["branch", "-D", branch]);
-  if (!deleted.ok && !/not found/i.test(`${deleted.stderr}${deleted.stdout}`)) {
-    errors.push(`git branch -D ${branch} failed: ${(deleted.stderr || deleted.stdout).trim()}`);
-  }
-
-  return errors.length > 0 ? { ok: false, error: errors[0] } : { ok: true };
-};
-
-/**
- * Orphaned worktrees are what a crashed or interrupted bridge leaves behind: a directory on disk
- * that no run owns. A running run's worktree is never touched, and neither is its branch — the
- * branch may hold the only copy of work that has not been reviewed yet.
- */
-export const pruneOrphanWorktrees = async (repoRoot: string): Promise<number> => {
-  // Resolved rather than assumed: a call from a subdirectory must still sweep the root the
-  // worktrees hang off, and resolving the root itself is a no-op.
-  const topLevel = await runGit(repoRoot, ["rev-parse", "--show-toplevel"]);
-  if (!topLevel.ok) return 0;
-  const root = path.resolve(topLevel.stdout.trim());
-  const worktreesRoot = path.join(root, ".worktrees");
-  let entries: string[];
-  try {
-    entries = await fsp.readdir(worktreesRoot);
-  } catch {
-    // Never dispatched from this repository, or the directory was already swept.
-    return 0;
-  }
-
-  const active = listActiveRuns();
-  const activeIds = new Set(active.map((run) => run.runId));
-  const activePaths = active
-    .map((run) => run.worktreePath)
-    .filter((value): value is string => typeof value === "string" && value.length > 0);
-
-  let removed = 0;
-  for (const entry of entries) {
-    if (!entry.startsWith("agy-")) continue;
-    const target = path.join(worktreesRoot, entry);
-    if (activeIds.has(entry.slice("agy-".length))) continue;
-    if (activePaths.some((activePath) => samePath(activePath, target))) continue;
-
-    let stat: Awaited<ReturnType<typeof fsp.lstat>>;
-    try {
-      stat = await fsp.lstat(target);
-    } catch {
-      continue;
-    }
-    // lstat, then reject links: rm -r follows a junction and would delete outside the tree.
-    if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
-
-    // A crashed run can leave its child behind, and the sweep is the last caller that will ever
-    // reap it: the directory stays EBUSY for as long as that process holds it.
-    const abandoned = readRunState(entry.slice("agy-".length));
-    if (abandoned && typeof abandoned.worktreePath === "string" && samePath(abandoned.worktreePath, target)) {
-      await stopChildProcess(abandoned.childPid);
-    }
-
-    const swept = await removeDirectory(target);
-    if (swept.ok) removed += 1;
-  }
-
-  // A registration whose directory is already gone is the same leak with nothing left to delete.
-  const staleRegistration = (await listWorktrees(root)).some(
-    (candidate) =>
-      isInsidePath(worktreesRoot, candidate.path) &&
-      path.basename(candidate.path).startsWith("agy-") &&
-      !fs.existsSync(candidate.path),
-  );
-  if (removed > 0 || staleRegistration) await runGit(root, ["worktree", "prune"]);
-
-  return removed;
-};
-
-/** Cleanup that must never mask the failure it is cleaning up after. */
-const destroyWorktree = async (repoRoot: string, worktreePath: string, branch: string): Promise<void> => {
-  await removeWorktree(repoRoot, worktreePath, branch).catch(() => undefined);
 };
 
 const splitNul = (value: string): string[] => value.split("\0").filter((entry) => entry.length > 0);
@@ -691,7 +510,7 @@ export const sandboxedGitEnv = (
     GIT_CONFIG_KEY_0: "core.hooksPath",
     GIT_CONFIG_VALUE_0: emptyHooksDir,
     // A repo-local binary (tsc, tsx) is only on PATH through here: a bare `pnpm run build` inside
-    // the worktree would otherwise resolve nothing and report a spurious command-not-found.
+    // the checkout would otherwise resolve nothing and report a spurious command-not-found.
     [pathKey]: currentPath ? `${binDir}${path.delimiter}${currentPath}` : binDir,
   };
 };
@@ -824,7 +643,7 @@ interface ExecHermesOptions {
   args: string[];
   cwd: string;
   timeoutSeconds: number;
-  /** The worktree's repository root, needed to read the session row for the turn-1 fallback check. */
+  /** The checkout's repository root, needed to read the session row for the turn-1 fallback check. */
   repoRoot: string;
   /** Layered child environment: hook sandboxing and the repo-local bin directory ride here. */
   env: NodeJS.ProcessEnv;
@@ -1459,7 +1278,6 @@ const pathIdentity = (target: string): string | null => {
   }
 };
 
-/** The hooks dir a linked worktree shares with its repository, before any sandbox overrides it. */
 /**
  * A `core.hooksPath` in the caller's own environment answers with the sandbox directory this worker
  * points its children at, so the guard would watch an empty dir while the repository's hooks were
@@ -1660,10 +1478,10 @@ const sweepCreatedBlockedPaths = async (
 };
 
 /**
- * Files a baseline port never carries into the worktree: `.worktrees` would nest the bridge's own
- * checkouts, and `node_modules` is regenerable bulk that only slows the copy down.
+ * Files a baseline never carries: `.git` is repository machinery and `node_modules` is regenerable
+ * bulk that only slows the snapshot down.
  */
-const BASELINE_SKIP_SEGMENTS = new Set([".git", ".worktrees", "node_modules"]);
+const BASELINE_SKIP_SEGMENTS = new Set([".git", "node_modules"]);
 
 const isBlockedBaselinePath = (relative: string): boolean => {
   const posix = relative.replace(/\\/g, "/");
@@ -1873,31 +1691,6 @@ const statusEntries = async (repoRoot: string): Promise<string[]> => {
     throw new Error(`git status failed in ${repoRoot}: ${(result.stderr || result.stdout).trim()}`);
   }
   return splitNul(result.stdout);
-};
-
-/** The subject identifies the review boundary; apply reads it back to find where the run started. */
-export const BASELINE_COMMIT_SUBJECT = "[AGY-BASE] Working tree baseline snapshot";
-
-/**
- * The newest baseline commit between the branch point and the run's tip, or null when the caller
- * was clean and the run branched straight from HEAD. `git log` is newest-first, so a stacked
- * baseline (a second dispatch on an already-ported tree) resolves to the most recent one.
- */
-const resolveBaselineSha = async (
-  repoRoot: string,
-  mergeBase: string,
-  branch: string,
-): Promise<string | null> => {
-  const found = await runGit(repoRoot, [
-    "log",
-    "--format=%H",
-    "--fixed-strings",
-    `--grep=${BASELINE_COMMIT_SUBJECT}`,
-    `${mergeBase}..${branch}`,
-  ]);
-  if (!found.ok) return null;
-  const first = found.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean);
-  return first ?? null;
 };
 
 /** A compacted session is still resumable, so the rollover budget bounds context, not failures. */
@@ -2192,7 +1985,10 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
   let clampProbeStarted = false;
   const warnOnClampedReasoning = (info: SessionAfterRun | null): void => {
     if (reasoningWarned) return;
-    const line = clampedReasoningWarning(options.reasoning ?? DEFAULT_REASONING, {
+    // A resumed session reports the level it was created with: comparing the caller's default
+    // against its wire level warns about a clamp nobody asked for.
+    const requested = info?.reasoningEffort ?? options.reasoning ?? DEFAULT_REASONING;
+    const line = clampedReasoningWarning(requested, {
       model: info?.model ?? options.model ?? DEFAULT_MODEL,
       provider: info?.provider,
       reasoningEffortWire: info?.reasoningEffortWire,
@@ -2302,7 +2098,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
             }
             if (!clampProbeStarted) {
               clampProbeStarted = true;
-              void readSessionAfterRun(reported, repoRoot)
+              void sessionProbe(reported, repoRoot)
                 .then((info) => warnOnClampedReasoning(info))
                 .catch(() => undefined);
             }
@@ -2411,7 +2207,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       const statusAfter = await statusEntries(repoRoot);
       const writtenDuringRun = statusAfter.filter((entry) => !statusBefore.has(entry));
       // A blocked path is absent from both trees: only a file that was actually on disk before the
-      // run is the caller's. A tracked blocked path deleted in the worktree beforehand is therefore
+      // run is the caller's. A tracked blocked path deleted in the checkout beforehand is therefore
       // not "existing", so a copy the run writes is deleted by the revert instead of kept.
       const existedBefore = new Set(blockedBefore.keys());
       // A blocked path the run rewrote or deleted kept its old listing line (or lost it): the byte
@@ -2539,10 +2335,11 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       // answered when nothing on disk says so.
       const attributionFailed = attributionUnknown && !failed;
       if (attributionFailed) {
-        result.warning = result.sessionId
+        const attributionWarning = result.sessionId
           ? `Could not verify which model answered session ${result.sessionId}: the session row is missing or names no model.`
           : "Could not verify which model answered: Hermes never reported a session id.";
-        result.message = `Dispatch unverified: ${result.warning} No fallback is reported because none can be proven.`;
+        result.warning = result.warning ? `${attributionWarning} ${result.warning}` : attributionWarning;
+        result.message = `Dispatch unverified: ${attributionWarning} No fallback is reported because none can be proven.`;
       }
 
       if (violations.length > 0) {
@@ -2770,37 +2567,30 @@ const recordedAfterTree = (state: RunState | null): string | null => {
 
 /**
  * Discard reverts the checkout to the tree the run started from; cancel stops a live run and does
- * the same. `apply` is a legacy action: a snapshot run is already in the caller's checkout, so there
- * is nothing to land, and refusing says so instead of pretending to have copied something.
- *
- * A run recorded before snapshots existed still resolves to its `.worktrees/agy-*` branch, so an
- * in-flight worktree from an older worker can still be applied or thrown away.
+ * the same.
  */
 export const manageWorktree = async (options: {
-  action: "apply" | "discard" | "cancel";
+  action: "discard" | "cancel";
   cwd: string;
-  /** The run handle hermes_dispatch reported (`agy-<runId>`), or a legacy branch name. */
+  /** The run handle hermes_dispatch reported (`agy-<runId>`). */
   runHandle?: string;
-  legacyBranch?: string;
-  worktreeBranch?: string;
   /** The run that is itself calling this after finishing; its state file still says `running`. */
   activeRunId?: string;
-}): Promise<{ success: boolean; message: string; patchPath?: string; violations?: string[]; reverted?: string[] }> => {
-  const handle = (options.runHandle ?? options.worktreeBranch ?? options.legacyBranch ?? "").trim();
+}): Promise<{ success: boolean; message: string; reverted?: string[] }> => {
+  const handle = (options.runHandle ?? "").trim();
   // Anything that is not a run handle is a user branch: reverting the checkout for it would destroy
   // work this bridge never made.
-  const match = handle.match(/^(?:hermes\/)?(?:agy-)?([A-Za-z0-9_-]+)$/);
+  const match = handle.match(/^agy-([A-Za-z0-9_-]+)$/);
   if (!match) {
     return {
       success: false,
       message:
         `Refusing to touch '${handle}': expected the run handle hermes_dispatch reported ` +
-        "(agy-<runId>) or a legacy hermes/agy-<runId> branch.",
+        "(agy-<runId>).",
     };
   }
 
   const runId = match[1];
-  const legacyBranch = `hermes/agy-${runId}`;
   const activeRun = readRunState(runId);
 
   // Cancel is the only action allowed to interrupt a live run: it kills the tree and settles the run
@@ -2848,7 +2638,7 @@ export const manageWorktree = async (options: {
     // the checkout in-process. Interrupt it and wait for it to go idle before reverting.
     if (cancelSessionId) {
       cancelInterrupt = await interruptHermesSession(cancelSessionId);
-      if (cancelInterrupt.gateway === "online" && !cancelInterrupt.idle) {
+      if (!cancelInterrupt.idle) {
         return {
           success: false,
           message:
@@ -2890,15 +2680,6 @@ export const manageWorktree = async (options: {
 
   const baselineTreeSha = activeRun?.baselineTreeSha ?? null;
   if (baselineTreeSha) {
-    if (options.action === "apply") {
-      return {
-        success: false,
-        message:
-          `Nothing to apply for run '${runId}': it executed directly in ${repoRoot}, so its changes ` +
-          `are already in the checkout. Use action=discard to revert them.`,
-      };
-    }
-
     // A completed run recorded the tree it ended on; a cancelled or crashed one has only what is on
     // disk now, and that is exactly what the revert has to remove. The child is reaped before the
     // snapshot: a process still writing would land its last edits after the tree was captured.
@@ -2948,174 +2729,14 @@ export const manageWorktree = async (options: {
     };
   }
 
-  // Legacy: a run recorded by a worker that still created `.worktrees/agy-*` checkouts.
-  const worktreesRoot = path.join(repoRoot, ".worktrees");
-  const entries = await listWorktrees(repoRoot);
-  const target = entries.find((entry) => entry.branch === legacyBranch);
-  if (!target) {
-    return {
-      // A cancel that killed a live run has already achieved its purpose; a missing worktree is only
-      // a failure when the caller expected one to be there to act on.
-      success: options.action === "cancel",
-      message:
-        options.action === "cancel"
-          ? `Cancelled run '${runId}'; it had no checkout under ${repoRoot} to revert.`
-          : `No worktree for branch '${legacyBranch}' under ${repoRoot}, and run '${runId}' recorded no snapshot to revert.`,
-    };
-  }
-  if (!isInsidePath(worktreesRoot, target.path)) {
-    return {
-      success: false,
-      message: `Refusing to touch '${target.path}': it is outside ${worktreesRoot}.`,
-    };
-  }
-
-  // Removal needs the directory to itself. A child still recorded for this run holds it open, so a
-  // Windows rm lands on EBUSY until that process exits. The pid is trusted only when the record
-  // names this worktree, because an abandoned record's pid may since have been recycled.
-  if (
-    options.action !== "cancel" &&
-    activeRun &&
-    typeof activeRun.worktreePath === "string" &&
-    samePath(activeRun.worktreePath, target.path)
-  ) {
-    await stopChildProcess(activeRun.childPid);
-  }
-
-  const cleanup = async (): Promise<string | null> => {
-    const removed = await removeWorktree(repoRoot, target.path, legacyBranch);
-    return removed.ok ? null : (removed.error ?? "worktree cleanup failed");
-  };
-
-  if (options.action === "discard" || options.action === "cancel") {
-    const cleanupError = await cleanup();
-    const verb = options.action === "cancel" ? "Cancelled and discarded" : "Discarded";
-    return cleanupError
-      ? { success: false, message: `${verb} the worktree but ${cleanupError}.` }
-      : { success: true, message: `${verb} worktree and branch '${legacyBranch}'.` };
-  }
-
-  // `merge-base` is the branch point, which is caller HEAD — it sits BELOW the baseline commit,
-  // so diffing from it re-emits the caller's uncommitted work and the patch collides with their
-  // dirty tree. The baseline commit is the review boundary: everything the caller already had.
-  const mergeBase = await runGit(repoRoot, ["merge-base", legacyBranch, "HEAD"]);
-  if (!mergeBase.ok) {
-    return {
-      success: false,
-      message: `Could not find a merge base for '${legacyBranch}': ${mergeBase.stderr.trim()}`,
-    };
-  }
-  const baseSha = (await resolveBaselineSha(repoRoot, mergeBase.stdout.trim(), legacyBranch)) ?? mergeBase.stdout.trim();
-
-  const staged = await runGit(target.path, ["-c", "core.quotePath=false", "add", "-N", "."]);
-  if (!staged.ok) {
-    return { success: false, message: `git add -N failed: ${(staged.stderr || staged.stdout).trim()}` };
-  }
-
-  const nameOnly = await runGit(target.path, [
-    "-c",
-    "core.quotePath=false",
-    "diff",
-    "--name-only",
-    "--no-renames",
-    "-z",
-    baseSha,
-  ]);
-  if (!nameOnly.ok) {
-    return { success: false, message: `git diff --name-only failed: ${(nameOnly.stderr || nameOnly.stdout).trim()}` };
-  }
-  const modifiedFiles = splitNul(nameOnly.stdout);
-
-  const porcelain = await runGit(target.path, [
-    "-c",
-    "core.quotePath=false",
-    "status",
-    "--porcelain=v1",
-    "-z",
-    "--ignored",
-    "--no-renames",
-  ]);
-  if (!porcelain.ok) {
-    return { success: false, message: `git status failed: ${(porcelain.stderr || porcelain.stdout).trim()}` };
-  }
-
-  // Re-checked at apply time: the worktree outlives the dispatch, so what was clean then may not be now.
-  const violations = secretViolations(
-    porcelain.stdout,
-    new Set(validateModifiedFiles(modifiedFiles, target.path).violations),
-  );
-  if (violations.length > 0) {
-    const cleanupError = await cleanup();
-    return {
-      success: false,
-      // The paths travel as a list: a caller re-splitting the message breaks on a name with ', '.
-      violations,
-      message:
-        `Refused to apply '${legacyBranch}': ${violations.join(", ")}. ` +
-        (cleanupError
-          ? `The worktree was not fully removed: ${cleanupError}.`
-          : "The worktree and branch were destroyed."),
-    };
-  }
-
-  const diff = await runGit(target.path, [
-    "-c",
-    "core.quotePath=false",
-    "diff",
-    "--binary",
-    "--no-renames",
-    baseSha,
-  ]);
-  if (!diff.ok) {
-    return { success: false, message: `git diff failed: ${(diff.stderr || diff.stdout).trim()}` };
-  }
-  if (!diff.stdout.trim()) {
-    const cleanupError = await cleanup();
-    return {
-      success: true,
-      message:
-        `No changes to apply on '${legacyBranch}'; worktree removed.` +
-        (cleanupError ? ` (${cleanupError})` : ""),
-    };
-  }
-
-  const patchDir = path.join(repoRoot, ".worktrees");
-  await fsp.mkdir(patchDir, { recursive: true });
-  const patchPath = path.join(patchDir, `${legacyBranch.replace(/[\\/]/g, "-")}.patch`);
-  await fsp.writeFile(patchPath, diff.stdout, "utf8");
-
-  // `git apply --3way` implies `--index`, which fails with "does not match index" when the caller
-  // has uncommitted/unstaged edits in any of the patched files. Try `--3way` first; if rejected by
-  // the index mismatch, fall back to applying directly to the working tree.
-  let applied = await runGit(repoRoot, ["apply", "--3way", "--binary", patchPath]);
-  const threeWay = applied.ok;
-  if (!applied.ok && /does not match index/i.test(`${applied.stdout}${applied.stderr}`)) {
-    applied = await runGit(repoRoot, ["apply", "--binary", patchPath]);
-  }
-  // A skipped hunk still exits 0: `Skipped patch 'x'` on either stream is a refusal, not a success.
-  if (!applied.ok || SKIPPED_PATCH.test(`${applied.stdout}${applied.stderr}`)) {
-    return {
-      success: false,
-      message:
-        `git apply failed: ${(applied.stderr || applied.stdout).trim()}. ` +
-        `The patch is at ${patchPath} and the worktree was kept.`,
-      patchPath,
-    };
-  }
-  // `--index` staged what the plain path leaves alone, so the same apply would sometimes hand the
-  // caller a staged index. The run lands in the working tree either way.
-  if (threeWay && modifiedFiles.length > 0) {
-    await runGit(repoRoot, ["reset", "-q", "--", ...literalPaths(modifiedFiles)]);
-  }
-
-  const cleanupError = await cleanup();
-  await fsp.rm(patchPath, { force: true });
   return {
-    success: true,
+    // A cancel that killed a live run has already achieved its purpose; a missing snapshot is only
+    // a failure when the caller expected one to be there to act on.
+    success: options.action === "cancel",
     message:
-      `Applied '${legacyBranch}' to ${repoRoot}; worktree removed.` +
-      (cleanupError ? ` (${cleanupError})` : ""),
-    patchPath,
+      options.action === "cancel"
+        ? `Cancelled run '${runId}'; it had no checkout under ${repoRoot} to revert.`
+        : `No run record for '${runId}' under ${repoRoot} recorded a snapshot to revert.`,
   };
 };
 

@@ -2,7 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { dispatchHermesTask, listHermesSessions, manageWorktree, pruneOrphanWorktrees } from "./hermes-cli.js";
+import { dispatchHermesTask, listHermesSessions, manageWorktree } from "./hermes-cli.js";
 import { inspectMemory, managePendingWrites } from "./memory-manager.js";
 
 const server = new McpServer({ name: "hermes-worker", version: "1.0.0" });
@@ -185,43 +185,17 @@ server.registerTool(
       "changes so unrelated edits survive. cancel is the only action that interrupts a running " +
       "dispatch: it kills the run's process tree, settles the run state so no waiter hangs, asks " +
       "the Hermes Gateway to interrupt the run's session turn and waits for it to go idle, then " +
-      "reverts the checkout the same way. apply is legacy only — a snapshot run is already in the " +
-      "caller's checkout, so it refuses with that explanation. A run recorded by an older worker " +
-      "that still created a .worktrees/agy-* branch can be applied or discarded through the same " +
-      "handle.",
+      "reverts the checkout the same way.",
     inputSchema: {
-      action: z.enum(["apply", "discard", "cancel"]),
+      action: z.enum(["discard", "cancel"]),
       cwd: z.string().describe("Repository root."),
       runHandle: z
         .string()
         .optional()
         .describe("Run handle reported by hermes_dispatch (runHandle / `agy-<runId>`)."),
-      worktreeBranch: z
-        .string()
-        .optional()
-        .describe("Legacy alias for runHandle: `hermes/agy-<runId>` from an older worker."),
     },
   },
   guard(async (args) => manageWorktree(args)),
-);
-
-server.registerTool(
-  "hermes_prune_worktrees",
-  {
-    title: "Sweep orphaned bridge worktrees",
-    description:
-      "Remove every .worktrees/agy-* directory that no running run owns, then prune git's worktree " +
-      "admin records. Dispatches no longer create worktrees, so this only sweeps what an older " +
-      "worker left behind: a running run's worktree and its branch are never touched. Returns the " +
-      "number of directories removed.",
-    inputSchema: {
-      cwd: z.string().describe("Repository root to sweep."),
-    },
-  },
-  guard(async (args) => {
-    const removed = await pruneOrphanWorktrees(args.cwd);
-    return { success: true, removed, message: `Removed ${removed} orphaned worktree(s) under ${args.cwd}.` };
-  }),
 );
 
 server.registerTool(

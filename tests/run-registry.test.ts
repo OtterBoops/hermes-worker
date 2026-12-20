@@ -43,8 +43,6 @@ const runningState = (runId: string, overrides: Partial<RunState> = {}): RunStat
   status: "running",
   runId,
   sessionName: "s",
-  worktreePath: "w",
-  branch: "hermes/agy-x",
   startedAt: 1_000,
   ...overrides,
 });
@@ -103,7 +101,7 @@ test("readRunState rejects a record that does not name its own run and status", 
   fs.writeFileSync(runStatePath(noId), JSON.stringify({ status: "running" }), "utf8");
   fs.writeFileSync(runStatePath(wrongId), JSON.stringify(runningState("someone-else")), "utf8");
   fs.writeFileSync(runStatePath(badStatus), JSON.stringify({ ...runningState(badStatus), status: "halfway" }), "utf8");
-  fs.writeFileSync(runStatePath(badPath), JSON.stringify({ ...runningState(badPath), worktreePath: 42 }), "utf8");
+  fs.writeFileSync(runStatePath(badPath), JSON.stringify({ ...runningState(badPath), repoRoot: 42 }), "utf8");
 
   for (const runId of [noId, wrongId, badStatus, badPath]) {
     assert.equal(readRunState(runId), null, `${runId} must not be read as a record`);
@@ -188,10 +186,10 @@ test("listActiveRuns sorts a malformed startedAt instead of returning arbitrary 
   });
 
   await fsp.mkdir(RUN_STATE_DIR, { recursive: true });
-  const { status, runId, sessionName, worktreePath, branch } = runningState(noStamp);
+  const { status, runId, sessionName } = runningState(noStamp);
   await fsp.writeFile(
     runStatePath(noStamp),
-    JSON.stringify({ status, runId, sessionName, worktreePath, branch, workerPid: process.pid }),
+    JSON.stringify({ status, runId, sessionName, workerPid: process.pid }),
     "utf8",
   );
   await writeRunState(runningState(stamped, { startedAt: Date.now(), workerPid: process.pid }));

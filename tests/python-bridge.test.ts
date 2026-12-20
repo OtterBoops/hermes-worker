@@ -6,6 +6,7 @@ import path from "node:path";
 import { run } from "../src/exec.js";
 import {
   BRIDGE_SCRIPT,
+  interruptHermesSession,
   runBridge,
   type InterruptSessionResult,
   type SubagentActivity,
@@ -388,6 +389,17 @@ const runBridgeWithFakeGateway = async (
   return JSON.parse(fs.readFileSync(responsePath, "utf8")) as Record<string, unknown>;
 };
 
+type ScriptedGatewayError = string | { message: string; code?: string | number };
+
+interface GatewayScenario {
+  /** `session.resume` answers in order; a string or `{ raise }` raises instead of answering. */
+  resume: Array<Record<string, unknown> | string | { raise: ScriptedGatewayError }>;
+  interrupt?: Record<string, unknown> | string | { raise: ScriptedGatewayError };
+  sessionInfo?: Record<string, unknown>;
+  /** Raises from the fake client's `__aenter__`, after `attachable()` already said online. */
+  connectError?: ScriptedGatewayError;
+}
+
 /**
  * Runs the bridge with a scripted fake Gateway: `resume` answers are consumed in order (a string
  * raises that reason), `interrupt` answers from the scenario, and every RPC is recorded.
@@ -396,11 +408,7 @@ const runBridgeWithGatewayScenario = async (
   t: TestContext,
   home: string,
   request: Record<string, unknown>,
-  scenario: {
-    resume: Array<Record<string, unknown> | string>;
-    interrupt?: Record<string, unknown> | string;
-    sessionInfo?: Record<string, unknown>;
-  },
+  scenario: GatewayScenario,
 ): Promise<{ response: Record<string, unknown>; calls: Array<{ method: string; params: Record<string, unknown> }> }> => {
   const python = await interpreterPath();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-bridge-gw-scenario-"));
@@ -423,10 +431,22 @@ const runBridgeWithGatewayScenario = async (
       "def record(name, params):",
       "    with open(calls_log, 'a', encoding='utf-8') as f:",
       "        f.write(json.dumps({'method': name, 'params': {k: v for k, v in params.items() if k != 'omit_messages'}}) + '\\n')",
-      "class _RPCError(Exception): pass",
+      "class _RPCError(Exception):",
+      "    def __init__(self, message='', code=None):",
+      "        super().__init__(message)",
+      "        self.code = code",
+      "def _scripted_error(value):",
+      "    if isinstance(value, dict):",
+      "        return _RPCError(str(value.get('message', '')), value.get('code'))",
+      "    return _RPCError(str(value))",
+      "def _raise_if_scripted(item):",
+      "    if isinstance(item, str): raise _RPCError(item)",
+      "    if isinstance(item, dict) and 'raise' in item: raise _scripted_error(item['raise'])",
       "class _Client:",
       "    resumes = 0",
-      "    async def __aenter__(self): return self",
+      "    async def __aenter__(self):",
+      "        if scenario.get('connectError'): raise _scripted_error(scenario['connectError'])",
+      "        return self",
       "    async def __aexit__(self, *args): return False",
       "    async def rpc(self, method, **kwargs):",
       "        record(method, kwargs)",
@@ -435,12 +455,12 @@ const runBridgeWithGatewayScenario = async (
       "            idx = min(_Client.resumes, len(items) - 1)",
       "            _Client.resumes += 1",
       "            item = items[idx]",
-      "            if isinstance(item, str): raise _RPCError(item)",
+      "            _raise_if_scripted(item)",
       "            return item",
       "        if method == 'session.info': return scenario.get('sessionInfo', {})",
       "        if method == 'session.interrupt':",
       "            item = scenario.get('interrupt', {})",
-      "            if isinstance(item, str): raise _RPCError(item)",
+      "            _raise_if_scripted(item)",
       "            return item",
       "        if method == 'session.detach': return {'detached': True}",
       "        return {}",
@@ -590,6 +610,108 @@ test("interrupt_session treats a missing gateway as unavailable and safe to reve
   const result = await runBridge<InterruptSessionResult>({ op: "interrupt_session", sessionId: "sess-no-gateway" });
   assert.equal(result.gateway, "unavailable", JSON.stringify(result));
   assert.equal(result.idle, true);
+});
+
+test("interrupt_session reports a failure after attach as online and not idle", async (t) => {
+  const { home, available } = await makeBridgeHome(t);
+  if (!available) return;
+
+  const { response } = await runBridgeWithGatewayScenario(
+    t,
+    home,
+    { op: "interrupt_session", sessionId: "sess-connect-fail" },
+    {
+      resume: [{}],
+      connectError: "gateway connection refused",
+    },
+  );
+  assert.equal(response.ok, true, JSON.stringify(response));
+  const result = response.result as InterruptSessionResult;
+  assert.equal(result.gateway, "online");
+  assert.equal(result.interrupted, false);
+  assert.equal(result.idle, false, "an attached gateway that fails later is never reported idle");
+  assert.match(result.reason, /gateway connection refused/);
+});
+
+test("interrupt_session treats formatted not_found RPC errors as idle", async (t) => {
+  const { home, available } = await makeBridgeHome(t);
+  if (!available) return;
+
+  const formatted = await runBridgeWithGatewayScenario(
+    t,
+    home,
+    { op: "interrupt_session", sessionId: "sess-missing-formatted" },
+    {
+      resume: [{ raise: "RPCError(code='not_found', message='session has no live route')" }],
+    },
+  );
+  assert.equal(formatted.response.ok, true, JSON.stringify(formatted.response));
+  const formattedResult = formatted.response.result as InterruptSessionResult;
+  assert.equal(formattedResult.gateway, "online");
+  assert.equal(formattedResult.interrupted, false);
+  assert.equal(formattedResult.idle, true, "a formatted RPC not_found means nothing is running");
+
+  const coded = await runBridgeWithGatewayScenario(
+    t,
+    home,
+    { op: "interrupt_session", sessionId: "sess-missing-coded" },
+    {
+      resume: [{ raise: { message: "session has no live route", code: "not_found" } }],
+    },
+  );
+  assert.equal(coded.response.ok, true, JSON.stringify(coded.response));
+  const codedResult = coded.response.result as InterruptSessionResult;
+  assert.equal(codedResult.gateway, "online");
+  assert.equal(codedResult.interrupted, false);
+  assert.equal(codedResult.idle, true, "an exception whose .code names not_found means nothing is running");
+});
+
+test("interrupt_session detaches every subscription id minted by resume", async (t) => {
+  const { home, available } = await makeBridgeHome(t);
+  if (!available) return;
+
+  const { response, calls } = await runBridgeWithGatewayScenario(
+    t,
+    home,
+    { op: "interrupt_session", sessionId: "sess-multi-sub" },
+    {
+      resume: [
+        { running: true, execution_generation: 4, subscription_id: "sub-1" },
+        { running: false, execution_generation: 4, subscription_id: "sub-2" },
+      ],
+      interrupt: {},
+    },
+  );
+  assert.equal(response.ok, true, JSON.stringify(response));
+  const result = response.result as InterruptSessionResult;
+  assert.equal(result.interrupted, true);
+  assert.equal(result.idle, true);
+  const detached = calls
+    .filter((call) => call.method === "session.detach")
+    .map((call) => call.params.subscription_id);
+  assert.ok(detached.includes("sub-1"), `sub-1 was not detached: ${JSON.stringify(detached)}`);
+  assert.ok(detached.includes("sub-2"), `sub-2 was not detached: ${JSON.stringify(detached)}`);
+});
+
+test("interruptHermesSession fails closed when the bridge cannot resolve an interpreter", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-bridge-no-python-"));
+  const previousHome = process.env.HERMES_HOME;
+  const previousPython = process.env.HERMES_PYTHON;
+  process.env.HERMES_HOME = home;
+  delete process.env.HERMES_PYTHON;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HERMES_HOME;
+    else process.env.HERMES_HOME = previousHome;
+    if (previousPython === undefined) delete process.env.HERMES_PYTHON;
+    else process.env.HERMES_PYTHON = previousPython;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const result = await interruptHermesSession("sess-no-bridge");
+  assert.equal(result.gateway, "unavailable");
+  assert.equal(result.interrupted, false);
+  assert.equal(result.idle, false, "a bridge failure must not masquerade as idle");
+  assert.equal(result.reason.length > 0, true, "the failure reason is reported");
 });
 
 test("gateway subagent children do not suppress the message cursor", async (t) => {

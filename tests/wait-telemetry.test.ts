@@ -288,8 +288,6 @@ test("a timed-out record gets the same verdict from the exit code and the sentin
     status: "completed",
     runId,
     sessionName: "s",
-    worktreePath: "w",
-    branch: "hermes/agy-telemetry",
     startedAt: Date.now() - 2_000,
     result: { success: true, timedOut: true, durationMs: 2_000, message: "Hermes exceeded 1800s and was killed." },
   });
@@ -386,8 +384,6 @@ test("the wait CLI renders the table, emits its sentinel and consumes the state"
     status: "completed",
     runId,
     sessionName: "s",
-    worktreePath: "w",
-    branch: "hermes/agy-telemetry",
     startedAt: Date.now() - 4_000,
     result: {
       success: true,

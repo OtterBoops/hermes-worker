@@ -8,7 +8,6 @@ import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
 import { isWindows, run } from "../src/exec.js";
 import {
-  BASELINE_COMMIT_SUBJECT,
   DEFAULT_FAST_WAIT_SECONDS,
   DEFAULT_MAX_COMPACTS,
   DEFAULT_MODEL,
@@ -24,7 +23,6 @@ import {
   parseGatewayRuntime,
   parseSessionIdLine,
   priorSessionHandoffPrompt,
-  pruneOrphanWorktrees,
   raceFastWait,
   readSessionAfterRun,
   readUsageReport,
@@ -91,25 +89,6 @@ const makeRepo = async (t: TestContext): Promise<{ repo: string }> => {
   await git(repo, ["add", "."]);
   await git(repo, ["commit", "-m", "initial"]);
   return { repo };
-};
-
-/**
- * A repository plus the `.worktrees/agy-*` checkout an older worker created. Nothing in the current
- * dispatch path makes one of these, so this fixture exists only for the legacy `manageWorktree`
- * compatibility surface and the orphan sweep.
- */
-const makeLegacyRepo = async (
-  t: TestContext,
-  runId = "test",
-): Promise<{ repo: string; worktree: string; branch: string }> => {
-  const { repo } = await makeRepo(t);
-  const branch = `hermes/agy-${runId}`;
-  const worktree = path.join(repo, ".worktrees", `agy-${runId}`);
-  fs.mkdirSync(path.join(repo, ".worktrees"), { recursive: true });
-  await git(repo, ["worktree", "add", "-b", branch, worktree, "HEAD"]);
-  // `.worktrees/` is excluded in production so a bridge worktree never appears in a diff.
-  fs.appendFileSync(path.join(repo, ".git", "info", "exclude"), "/.worktrees/\n", "utf8");
-  return { repo, worktree, branch };
 };
 
 const branchExists = async (repo: string, branch: string): Promise<boolean> =>
@@ -559,13 +538,15 @@ const makeDispatchRepo = async (
     exitCode?: number;
     payload?: StubPayload;
   } = {},
-): Promise<{ repo: string; home: string; sessionId: string; callsPath: string }> => {
+): Promise<{ repo: string; home: string; sessionId: string; callsPath: string; bridgeScenarioPath: string }> => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-worker-dispatch-"));
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-worker-dispatch-home-"));
   const callsPath = path.join(home, "calls.jsonl");
+  const bridgeScenarioPath = path.join(home, "bridge-scenario.json");
   const previousHome = process.env.HERMES_HOME;
   const previousBin = process.env.HERMES_BIN;
   const previousPython = process.env.HERMES_PYTHON;
+  const previousScenario = process.env.HCLI_BRIDGE_SCENARIO;
   t.after(() => {
     if (previousHome === undefined) delete process.env.HERMES_HOME;
     else process.env.HERMES_HOME = previousHome;
@@ -573,6 +554,8 @@ const makeDispatchRepo = async (
     else process.env.HERMES_BIN = previousBin;
     if (previousPython === undefined) delete process.env.HERMES_PYTHON;
     else process.env.HERMES_PYTHON = previousPython;
+    if (previousScenario === undefined) delete process.env.HCLI_BRIDGE_SCENARIO;
+    else process.env.HCLI_BRIDGE_SCENARIO = previousScenario;
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(home, { recursive: true, force: true });
   });
@@ -603,6 +586,41 @@ const makeDispatchRepo = async (
     "utf8",
   );
 
+  // A fake interpreter satisfies the bridge probe and answers interrupt_session requests, so cancel
+  // tests exercise the Gateway step without depending on a real Hermes install.
+  const fakeBridge = path.join(home, "fake-bridge-python.mjs");
+  fs.writeFileSync(
+    fakeBridge,
+    [
+      'import fs from "node:fs";',
+      'const argv = process.argv.slice(2);',
+      'if (argv.includes("-c")) {',
+      '  process.stdout.write("HERMES_PY_OK\\n");',
+      "  process.exit(0);",
+      "}",
+      "const request = JSON.parse(fs.readFileSync(argv[argv.length - 2], \"utf8\"));",
+      "let result = {};",
+      'const scenarioFile = process.env.HCLI_BRIDGE_SCENARIO;',
+      "if (scenarioFile && fs.existsSync(scenarioFile)) {",
+      "  const scenario = JSON.parse(fs.readFileSync(scenarioFile, \"utf8\"));",
+      "  result = scenario[request.op] ?? {};",
+      '} else if (request.op === "interrupt_session") {',
+      '  result = { sessionId: request.sessionId, gateway: "unavailable", interrupted: false, idle: true, reason: "no_gateway" };',
+      "}",
+      "fs.writeFileSync(argv[argv.length - 1], JSON.stringify({ ok: true, result }));",
+    ].join("\n"),
+    "utf8",
+  );
+  const fakePython = path.join(home, isWindows ? "fake-python.cmd" : "fake-python");
+  fs.writeFileSync(
+    fakePython,
+    isWindows
+      ? `@echo off\r\n"${process.execPath}" "${fakeBridge}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${fakeBridge}" "$@"\n`,
+    "utf8",
+  );
+  if (!isWindows) fs.chmodSync(fakePython, 0o755);
+
   await git(repo, ["init", "-b", "main"]);
   fs.writeFileSync(path.join(repo, "README.md"), "# fixture\n", "utf8");
   await git(repo, ["add", "."]);
@@ -610,9 +628,9 @@ const makeDispatchRepo = async (
 
   process.env.HERMES_HOME = home;
   process.env.HERMES_BIN = bin;
-  // A leaked interpreter from an earlier fixture would make every attribution probe spawn Python.
-  delete process.env.HERMES_PYTHON;
-  return { repo, home, sessionId, callsPath };
+  process.env.HERMES_PYTHON = fakePython;
+  process.env.HCLI_BRIDGE_SCENARIO = bridgeScenarioPath;
+  return { repo, home, sessionId, callsPath, bridgeScenarioPath };
 };
 
 /**
@@ -1184,6 +1202,13 @@ test("uniqueSessionTitle makes a create-mode title unique and stays inside the g
   const long = uniqueSessionTitle("x".repeat(200), "run-a");
   assert.ok(long.length <= 100, `title was ${long.length} chars`);
   assert.ok(long.endsWith(" #run-a"));
+  assert.equal(uniqueSessionTitle("", "run-a"), "#run-a", "a blank base must not leave a leading space");
+  assert.equal(uniqueSessionTitle("   ", "run-a"), "#run-a");
+  const longRun = uniqueSessionTitle("base", "r".repeat(200));
+  assert.ok(longRun.length <= 100, `title was ${longRun.length} chars`);
+  assert.equal(longRun.startsWith(" "), false, "no leading space even when the suffix fills the budget");
+  const longEmpty = uniqueSessionTitle("", "r".repeat(200));
+  assert.ok(longEmpty.length <= 100, `title was ${longEmpty.length} chars`);
 });
 
 test("a resume-mode dispatch carries only what a resumed session can still accept", () => {
@@ -1669,7 +1694,7 @@ test("runVerifyCommand reports the exit status and both output streams", async (
 });
 
 // ---------------------------------------------------------------------------------------------
-// manageWorktree: snapshot runs revert, legacy worktrees still apply
+// manageWorktree: snapshot runs revert and unknown handles are refused
 // ---------------------------------------------------------------------------------------------
 
 test("discard reverts a snapshot run to the tree it started from", async (t) => {
@@ -1705,53 +1730,20 @@ test("discard reverts a snapshot run to the tree it started from", async (t) => 
   assert.equal(await git(repo, ["status", "--porcelain"]), "", "the checkout is back to the baseline");
 });
 
-test("apply refuses a snapshot run, naming discard as the way to revert", async (t) => {
-  const runId = `apply-snapshot-${process.pid}-${Date.now().toString(36)}`;
-  const { repo } = await makeDispatchRepo(t);
-  t.after(() => clearRunState(runId));
-
-  const result = (await dispatchHermesTask({
-    cwd: repo,
-    prompt: "Add auto-applied.ts to the repository root.",
-    runId,
-    fastWaitSeconds: 120,
-  })) as DispatchResult;
-  await writeRunState({
-    status: "completed",
-    runId,
-    sessionName: result.sessionName,
-    repoRoot: repo,
-    baselineTreeSha: result.baselineTreeSha,
-    startedAt: Date.now(),
-    result,
-  });
-
-  const applied = await manageWorktree({ action: "apply", cwd: repo, runHandle: `agy-${runId}` });
-  assert.equal(applied.success, false);
-  assert.match(applied.message, /Nothing to apply/);
-  assert.match(applied.message, /already in the checkout/);
-  assert.match(applied.message, /action=discard/);
-  assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), true, "a refusal must not touch anything");
-});
-
-test("manageWorktree never acts on a branch it did not create", async (t) => {
-  const { repo, branch } = await makeLegacyRepo(t);
-  await git(repo, ["branch", "hermes/other"]);
+test("manageWorktree refuses handles that are not a run handle", async (t) => {
+  const { repo } = await makeRepo(t);
   const head = await headSha(repo);
+  await git(repo, ["branch", "hermes/other"]);
   await git(repo, ["branch", "committed-ref"]);
 
-  // A user branch resolves at most to a run id, so it can only ever match `hermes/agy-<id>`: none of
-  // these exist, and nothing may be deleted for them.
-  for (const forbidden of ["main", "hermes/other", "committed-ref"]) {
-    for (const action of ["apply", "discard"] as const) {
-      const result = await manageWorktree({ action, cwd: repo, worktreeBranch: forbidden });
-      assert.equal(result.success, false, `${action} ${forbidden} must be refused`);
-      assert.match(result.message, /No worktree for branch|Refusing to touch/);
-    }
+  // A user branch, a legacy branch name and a fabricated handle are not run handles this bridge
+  // reported: reverting the checkout for any of them would destroy work the bridge never made.
+  for (const forbidden of ["main", "hermes/other", "committed-ref", "hermes/agy-missing"]) {
+    const result = await manageWorktree({ action: "discard", cwd: repo, runHandle: forbidden });
+    assert.equal(result.success, false, `discard ${forbidden} must be refused`);
+    assert.match(result.message, /Refusing to touch/);
   }
-
-  // A handle that is not even shaped like a run id is refused outright, with nothing read from disk.
-  for (const malformed of ["../evil", "hermes/agy-x;rm", "a/b/c"]) {
+  for (const malformed of ["../evil", "hermes/agy-x;rm", "a/b/c", "agy-../evil"]) {
     const result = await manageWorktree({ action: "discard", cwd: repo, runHandle: malformed });
     assert.equal(result.success, false);
     assert.match(result.message, /Refusing to touch/);
@@ -1760,536 +1752,7 @@ test("manageWorktree never acts on a branch it did not create", async (t) => {
   assert.equal(await branchExists(repo, "main"), true, "main must survive");
   assert.equal(await branchExists(repo, "hermes/other"), true, "a foreign hermes/ branch must survive");
   assert.equal(await branchExists(repo, "committed-ref"), true);
-  assert.equal(await branchExists(repo, branch), true, "the bridge worktree was never touched");
   assert.equal(await headSha(repo), head);
-  assert.equal(fs.existsSync(path.join(repo, ".worktrees", "agy-test")), true);
-});
-
-test("apply lands the legacy worktree diff on the checkout and leaves no worktree behind", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  fs.writeFileSync(path.join(worktree, "feature.ts"), "export const feature = () => 42;\n", "utf8");
-  fs.writeFileSync(path.join(repo, "README.md"), "# fixture\n\nlocal note\n", "utf8");
-
-  const result = await manageWorktree({ action: "apply", cwd: repo, worktreeBranch: branch });
-  assert.equal(result.success, true, result.message);
-
-  assert.equal(fs.existsSync(path.join(repo, "feature.ts")), true, "the new file should be applied");
-  assert.equal(fs.existsSync(worktree), false, "the worktree directory should be gone");
-  assert.equal(fs.readFileSync(path.join(repo, "README.md"), "utf8"), "# fixture\n\nlocal note\n");
-  assert.equal(await branchExists(repo, branch), false);
-  assert.equal((await git(repo, ["worktree", "list", "--porcelain"])).includes(branch), false);
-});
-
-test("apply diffs from the baseline commit, so a dirty caller does not block it", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-
-  // A caller with real uncommitted work: the legacy port carried it into a baseline commit inside
-  // the worktree, so `merge-base` sits BELOW it and only the run's own work is applied.
-  fs.writeFileSync(path.join(repo, "README.md"), "# fixture\n\ncaller work in progress\n", "utf8");
-  fs.writeFileSync(path.join(worktree, "README.md"), "# fixture\n\ncaller work in progress\n", "utf8");
-  await git(worktree, ["add", "."]);
-  await git(worktree, ["commit", "-m", BASELINE_COMMIT_SUBJECT]);
-
-  fs.writeFileSync(path.join(worktree, "feature.ts"), "export const feature = () => 42;\n", "utf8");
-  await git(worktree, ["add", "."]);
-  await git(worktree, ["commit", "-m", "the run's own work"]);
-
-  const result = await manageWorktree({ action: "apply", cwd: repo, worktreeBranch: branch });
-  assert.equal(result.success, true, result.message);
-  assert.equal(fs.existsSync(path.join(repo, "feature.ts")), true);
-  // The caller's own uncommitted edit is not the run's to apply, and must survive untouched.
-  assert.equal(
-    fs.readFileSync(path.join(repo, "README.md"), "utf8"),
-    "# fixture\n\ncaller work in progress\n",
-  );
-  assert.equal(fs.existsSync(worktree), false);
-});
-
-test("discard on a legacy run removes the worktree and branch without touching the checkout", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  fs.writeFileSync(path.join(worktree, "abandoned.ts"), "export const abandoned = true;\n", "utf8");
-
-  const result = await manageWorktree({ action: "discard", cwd: repo, worktreeBranch: branch });
-  assert.equal(result.success, true, result.message);
-  assert.equal(fs.existsSync(path.join(repo, "abandoned.ts")), false);
-  assert.equal(fs.existsSync(worktree), false);
-  assert.equal(await branchExists(repo, branch), false);
-});
-
-test("apply on an unknown branch reports instead of guessing", async (t) => {
-  const { repo } = await makeLegacyRepo(t);
-  const result = await manageWorktree({ action: "apply", cwd: repo, worktreeBranch: "hermes/agy-missing" });
-  assert.equal(result.success, false);
-  assert.match(result.message, /No worktree for branch/);
-  assert.match(result.message, /recorded no snapshot to revert/);
-});
-
-test("apply works when cwd is a subdirectory of the repository", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  const nested = path.join(repo, "src", "deep");
-  fs.mkdirSync(nested, { recursive: true });
-  fs.writeFileSync(path.join(nested, "keep.ts"), "export const keep = 1;\n", "utf8");
-  await git(repo, ["add", "."]);
-  await git(repo, ["commit", "-m", "nested"]);
-  fs.writeFileSync(path.join(worktree, "landed.ts"), "export const landed = true;\n", "utf8");
-
-  const result = await manageWorktree({ action: "apply", cwd: nested, worktreeBranch: branch });
-  assert.equal(result.success, true, result.message);
-  assert.equal(fs.existsSync(path.join(repo, "landed.ts")), true, "the patch must land at the repo root");
-  assert.equal(fs.existsSync(path.join(nested, "landed.ts")), false);
-});
-
-test("a quoted unicode filename is captured intact, and a rename into .env is refused", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  const unicode = "naïve file ünïcode.ts";
-  fs.writeFileSync(path.join(worktree, unicode), "export const ünïcode = 1;\n", "utf8");
-
-  // Rename a tracked file to .env: --no-renames surfaces that as a delete plus a blocked add.
-  fs.renameSync(path.join(worktree, "README.md"), path.join(worktree, ".env"));
-
-  const result = await manageWorktree({ action: "apply", cwd: repo, worktreeBranch: branch });
-  assert.equal(result.success, false);
-  assert.match(result.message, /Refused to apply/);
-  assert.match(result.message, /\.env/);
-
-  // The refusal destroys the worktree: nothing is left to apply from and no branch survives.
-  assert.equal(fs.existsSync(worktree), false, "the worktree must be destroyed");
-  assert.equal(await branchExists(repo, branch), false, "the branch must be destroyed");
-  assert.equal(fs.existsSync(path.join(repo, unicode)), false, "nothing may land on the checkout");
-  assert.equal(fs.existsSync(path.join(repo, ".env")), false);
-  assert.equal(fs.readFileSync(path.join(repo, "README.md"), "utf8"), "# fixture\n");
-});
-
-test("an ignored .env is a violation even though git diff cannot see it", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  fs.appendFileSync(path.join(repo, ".git", "info", "exclude"), ".env\n", "utf8");
-  fs.writeFileSync(path.join(worktree, "innocuous.ts"), "export const innocent = true;\n", "utf8");
-  fs.writeFileSync(path.join(worktree, ".env"), "SECRET=please-do-not-land\n", "utf8");
-
-  const result = await manageWorktree({ action: "apply", cwd: repo, worktreeBranch: branch });
-  assert.equal(result.success, false, "an excluded secret must block the apply");
-  assert.match(result.message, /Refused to apply/);
-  assert.match(result.message, /\.env/);
-  assert.equal(fs.existsSync(path.join(repo, ".env")), false, "the ignored file must never be applied");
-  assert.equal(fs.existsSync(path.join(repo, "innocuous.ts")), false);
-  assert.equal(await branchExists(repo, branch), false);
-});
-
-test("an ignored secret directory blocks the apply", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  fs.appendFileSync(path.join(repo, ".git", "info", "exclude"), ".env/\n", "utf8");
-  fs.writeFileSync(path.join(worktree, "innocuous.ts"), "export const innocent = true;\n", "utf8");
-  fs.mkdirSync(path.join(worktree, ".env"), { recursive: true });
-  fs.writeFileSync(path.join(worktree, ".env", "local"), "TOKEN=please-do-not-land\n", "utf8");
-
-  const result = await manageWorktree({ action: "apply", cwd: repo, worktreeBranch: branch });
-  assert.equal(result.success, false, "a secret directory must block the apply");
-  assert.match(result.message, /Refused to apply/);
-  assert.match(result.message, /\.env/);
-  assert.equal(fs.existsSync(path.join(repo, ".env")), false);
-  assert.equal(fs.existsSync(path.join(repo, "innocuous.ts")), false);
-});
-
-test("a conflicting legacy apply fails, keeps the worktree and leaves the patch for inspection", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  fs.writeFileSync(path.join(worktree, "README.md"), "# fixture\n\nhermes edit\n", "utf8");
-  await git(worktree, ["add", "."]);
-  await git(worktree, ["commit", "-m", "hermes edit"]);
-  fs.writeFileSync(path.join(repo, "README.md"), "# fixture\n\ncaller edit\n", "utf8");
-  await git(repo, ["add", "."]);
-  await git(repo, ["commit", "-m", "caller edit"]);
-
-  const result = await manageWorktree({ action: "apply", cwd: repo, worktreeBranch: branch });
-  assert.equal(result.success, false, "a conflicting patch must not report success");
-  assert.match(result.message, /git apply failed/);
-  assert.notEqual(result.patchPath, undefined, "the patch must be kept for inspection");
-  assert.equal(fs.existsSync(worktree), true, "a failed apply keeps the worktree");
-  assert.equal(await branchExists(repo, branch), true);
-});
-
-test("a filename that mentions a skipped patch still applies", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  const named = "Skipped patch notes.md";
-  fs.writeFileSync(path.join(repo, named), "# notes\n", "utf8");
-  await git(repo, ["add", named]);
-  await git(repo, ["commit", "-m", "track the notes"]);
-  await git(worktree, ["reset", "--hard", await headSha(repo)]);
-  fs.writeFileSync(path.join(worktree, named), "# notes\n\nhermes edit\n", "utf8");
-
-  const result = await manageWorktree({ action: "apply", cwd: repo, worktreeBranch: branch });
-  assert.equal(result.success, true, result.message);
-  assert.equal(fs.readFileSync(path.join(repo, named), "utf8"), "# notes\n\nhermes edit\n");
-});
-
-/**
- * `git apply --3way` implies `--index`, so the merge path stages what the plain path leaves
- * unstaged. The caller's index is theirs: an apply lands in the working tree either way.
- */
-test("apply leaves the caller's index alone whichever git path it took", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  fs.writeFileSync(path.join(worktree, "README.md"), "# fixture\n\nhermes edit\n", "utf8");
-
-  const result = await manageWorktree({ action: "apply", cwd: repo, worktreeBranch: branch });
-  assert.equal(result.success, true, result.message);
-  const status = await git(repo, ["status", "--porcelain"]);
-  assert.match(status, /^ M README\.md$/m, `the applied file must stay unstaged, got:\n${status}`);
-});
-
-test("a binary file round-trips byte for byte through a legacy patch", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  const bytes = Buffer.from([0x00, 0x01, 0xff, 0xfe, 0xe9, 0x0d, 0x0a, 0x7f, 0x00, 0x42]);
-  fs.writeFileSync(path.join(worktree, "asset.bin"), bytes);
-
-  const result = await manageWorktree({ action: "apply", cwd: repo, worktreeBranch: branch });
-  assert.equal(result.success, true, result.message);
-  assert.deepEqual([...fs.readFileSync(path.join(repo, "asset.bin"))], [...bytes]);
-});
-
-// ---------------------------------------------------------------------------------------------
-// Removal mechanics (EPERM/EBUSY retries, child reaping) — legacy machinery, still reachable
-// ---------------------------------------------------------------------------------------------
-
-/** A worktree as a crashed dispatch leaves it: a directory on disk that no run record owns. */
-const makeOrphan = (repo: string, runId: string): string => {
-  const target = path.join(repo, ".worktrees", `agy-${runId}`);
-  fs.mkdirSync(path.join(target, "src"), { recursive: true });
-  fs.writeFileSync(path.join(target, "src", "leftover.ts"), "export const leftover = 1;\n", "utf8");
-  return target;
-};
-
-/**
- * Windows holds a directory handle open briefly after its process exits, so an rm lands on EPERM
- * and a single attempt leaks the directory. The helper must retry rather than surrender.
- *
- * A worktree missing its `.git` file is the cheapest way to make git refuse the removal, which is
- * what pushes the cleanup onto the disk sweep the mock is watching.
- */
-const breakWorktree = (worktree: string): void => {
-  fs.rmSync(path.join(worktree, ".git"));
-};
-
-test("a transient EPERM on the worktree directory is retried, not reported as a failure", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  breakWorktree(worktree);
-  const realRm = fsp.rm.bind(fsp);
-  let attempts = 0;
-
-  const handle = mock.method(fsp, "rm", async (target: unknown, options?: unknown) => {
-    // Only the worktree path fails: the branch's own bookkeeping and the test's cleanup stay real.
-    if (path.resolve(String(target)) === path.resolve(worktree)) {
-      attempts += 1;
-      if (attempts <= 2) {
-        throw Object.assign(new Error(`EPERM: operation not permitted, rmdir '${worktree}'`), {
-          code: "EPERM",
-        });
-      }
-    }
-    return realRm(target as Parameters<typeof fsp.rm>[0], options as Parameters<typeof fsp.rm>[1]);
-  });
-  t.after(() => handle.mock.restore());
-
-  const startedAt = Date.now();
-  const result = await manageWorktree({ action: "discard", cwd: repo, worktreeBranch: branch });
-  const elapsed = Date.now() - startedAt;
-
-  assert.equal(result.success, true, `a lock that clears must not be a failure: ${result.message}`);
-  assert.equal(fs.existsSync(worktree), false, "the worktree directory must be gone");
-  assert.equal(attempts, 3, "two EPERM attempts must be retried until the removal succeeds");
-  // Paced backoff, not a spin: two retries have to cost real time.
-  assert.ok(elapsed >= 400, `retries must back off, took ${elapsed}ms`);
-  assert.equal(await branchExists(repo, branch), false);
-});
-
-test("a removal that never clears is reported with the path and the OS error", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  breakWorktree(worktree);
-  const realRm = fsp.rm.bind(fsp);
-
-  const handle = mock.method(fsp, "rm", async (target: unknown, options?: unknown) => {
-    if (path.resolve(String(target)) === path.resolve(worktree)) {
-      throw Object.assign(new Error(`EPERM: operation not permitted, rmdir '${worktree}'`), {
-        code: "EPERM",
-      });
-    }
-    return realRm(target as Parameters<typeof fsp.rm>[0], options as Parameters<typeof fsp.rm>[1]);
-  });
-  t.after(() => handle.mock.restore());
-
-  const result = await manageWorktree({ action: "discard", cwd: repo, worktreeBranch: branch });
-
-  assert.equal(result.success, false, "a directory that survives on disk is a real failure");
-  assert.match(result.message, /could not delete/);
-  assert.match(result.message, /EPERM/);
-  assert.equal(fs.existsSync(worktree), true, "the surviving directory must be reported, not hidden");
-});
-
-/**
- * git validates the worktree's own `.git` file before it removes anything, so a damaged worktree is
- * refused outright with the directory left behind. Sweeping it and pruning the admin record is the
- * same end state, so the run must not report a cleanup failure for it.
- */
-test("a worktree git refuses to remove is still a clean removal once the directory is gone", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  breakWorktree(worktree);
-
-  const refused = await run("git", ["worktree", "remove", "--force", worktree], {
-    cwd: repo,
-    env: GIT_IDENTITY,
-    timeoutMs: 60_000,
-  });
-  assert.notEqual(refused.code, 0, "the fixture must reproduce git's refusal");
-  assert.equal(fs.existsSync(worktree), true, "git refuses without removing anything");
-
-  const result = await manageWorktree({ action: "discard", cwd: repo, worktreeBranch: branch });
-
-  assert.equal(result.success, true, `git's refusal alone must not be a failure: ${result.message}`);
-  assert.equal(fs.existsSync(worktree), false, "the damaged directory must be swept from disk");
-  assert.equal(await branchExists(repo, branch), false);
-  assert.equal(
-    (await git(repo, ["worktree", "list", "--porcelain"])).includes(worktree.replace(/\\/g, "/")),
-    false,
-    "the admin record must be pruned",
-  );
-});
-
-/** A process sitting in a directory holds that directory open: the handle Windows reports as EBUSY. */
-const holdDirectoryOpen = async (t: TestContext, cwd: string): Promise<number> => {
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
-    cwd,
-    stdio: "ignore",
-    windowsHide: true,
-  });
-  t.after(() => {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // already gone
-    }
-  });
-  await new Promise((resolve) => child.once("spawn", resolve));
-  assert.equal(typeof child.pid, "number");
-  return child.pid as number;
-};
-
-/**
- * EBUSY is Windows reporting the directory still being held open, and the lock clears on its own:
- * abandoning the removal on the first attempt is the leak this retry exists to prevent.
- */
-test("a transient EBUSY on the worktree directory is retried, not reported as a failure", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  breakWorktree(worktree);
-  const realRm = fsp.rm.bind(fsp);
-  let attempts = 0;
-
-  const handle = mock.method(fsp, "rm", async (target: unknown, options?: unknown) => {
-    if (path.resolve(String(target)) === path.resolve(worktree)) {
-      attempts += 1;
-      if (attempts <= 2) {
-        throw Object.assign(new Error(`EBUSY: resource busy or locked, rmdir '${worktree}'`), {
-          code: "EBUSY",
-        });
-      }
-    }
-    return realRm(target as Parameters<typeof fsp.rm>[0], options as Parameters<typeof fsp.rm>[1]);
-  });
-  t.after(() => handle.mock.restore());
-
-  const result = await manageWorktree({ action: "discard", cwd: repo, worktreeBranch: branch });
-
-  assert.equal(result.success, true, `a lock that clears must not be a failure: ${result.message}`);
-  assert.equal(fs.existsSync(worktree), false, "the worktree directory must be gone");
-  assert.equal(attempts, 3, "two EBUSY attempts must be retried until the removal succeeds");
-});
-
-test("a removal locked by EBUSY for good is reported with the path and the OS error", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  breakWorktree(worktree);
-  const realRm = fsp.rm.bind(fsp);
-
-  const handle = mock.method(fsp, "rm", async (target: unknown, options?: unknown) => {
-    if (path.resolve(String(target)) === path.resolve(worktree)) {
-      throw Object.assign(new Error(`EBUSY: resource busy or locked, rmdir '${worktree}'`), {
-        code: "EBUSY",
-      });
-    }
-    return realRm(target as Parameters<typeof fsp.rm>[0], options as Parameters<typeof fsp.rm>[1]);
-  });
-  t.after(() => handle.mock.restore());
-
-  const result = await manageWorktree({ action: "discard", cwd: repo, worktreeBranch: branch });
-
-  assert.equal(result.success, false, "a directory that survives on disk is a real failure");
-  assert.match(result.message, /could not delete/);
-  assert.match(result.message, /EBUSY/);
-  assert.equal(fs.existsSync(worktree), true, "the surviving directory must be reported, not hidden");
-});
-
-test("a child still running in the worktree is killed before the removal is attempted", async (t) => {
-  const runId = `held-${process.pid}-${Date.now().toString(36)}`;
-  const { repo, worktree, branch } = await makeLegacyRepo(t, runId);
-  const childPid = await holdDirectoryOpen(t, worktree);
-  await writeRunState({
-    status: "completed",
-    runId,
-    sessionName: "s",
-    worktreePath: worktree,
-    branch,
-    startedAt: Date.now(),
-    childPid,
-  });
-  t.after(() => clearRunState(runId));
-
-  const realRm = fsp.rm.bind(fsp);
-  const root = path.resolve(worktree);
-  let touchesWhileAlive = 0;
-  const handle = mock.method(fsp, "rm", async (target: unknown, options?: unknown) => {
-    // Anything inside the worktree counts: even a file removal starts taking the directory apart
-    // while the child can still write into it.
-    const resolved = path.resolve(String(target));
-    if ((resolved === root || resolved.startsWith(root + path.sep)) && isPidAlive(childPid)) {
-      touchesWhileAlive += 1;
-    }
-    return realRm(target as Parameters<typeof fsp.rm>[0], options as Parameters<typeof fsp.rm>[1]);
-  });
-  t.after(() => handle.mock.restore());
-
-  const result = await manageWorktree({ action: "discard", cwd: repo, worktreeBranch: branch });
-
-  assert.equal(result.success, true, result.message);
-  assert.equal(isPidAlive(childPid), false, "the run's child must not survive its worktree");
-  assert.equal(touchesWhileAlive, 0, "nothing may be deleted while the child still holds the directory");
-  assert.equal(fs.existsSync(worktree), false);
-  assert.equal(await branchExists(repo, branch), false);
-});
-
-test("a recorded child is left alone when the run's record names another worktree", async (t) => {
-  const runId = `foreign-${process.pid}-${Date.now().toString(36)}`;
-  const { repo, branch } = await makeLegacyRepo(t, runId);
-  // Anywhere but the repository: this test is about the pid, and a child inside the fixture would
-  // make the fixture's own teardown fail instead of the removal under test.
-  const childPid = await holdDirectoryOpen(t, os.tmpdir());
-  await writeRunState({
-    status: "completed",
-    runId,
-    sessionName: "s",
-    // An abandoned record's pid can be recycled by an unrelated process, so the worktree the record
-    // names decides whether that pid belongs to this cleanup at all.
-    worktreePath: path.join(repo, ".worktrees", "agy-somewhere-else"),
-    branch,
-    startedAt: Date.now(),
-    childPid,
-  });
-  t.after(() => clearRunState(runId));
-
-  const result = await manageWorktree({ action: "discard", cwd: repo, worktreeBranch: branch });
-
-  assert.equal(result.success, true, result.message);
-  assert.equal(isPidAlive(childPid), true, "a pid from a record naming another worktree must not be signalled");
-});
-
-test("pruneOrphanWorktrees kills the child a crashed run left holding its worktree", async (t) => {
-  const runId = `crashed-${process.pid}-${Date.now().toString(36)}`;
-  const { repo, worktree, branch } = await makeLegacyRepo(t, runId);
-  const childPid = await holdDirectoryOpen(t, worktree);
-  await writeRunState({
-    status: "completed",
-    runId,
-    sessionName: "s",
-    worktreePath: worktree,
-    branch,
-    startedAt: Date.now(),
-    childPid,
-  });
-  t.after(() => clearRunState(runId));
-
-  const removed = await pruneOrphanWorktrees(repo);
-
-  assert.equal(removed, 1, `the orphan must be swept, removed ${removed}`);
-  assert.equal(isPidAlive(childPid), false, "the sweep is the last caller that can reap the child");
-  assert.equal(fs.existsSync(worktree), false);
-});
-
-test("a directory already deleted from disk removes without error", async (t) => {
-  const { repo, worktree, branch } = await makeLegacyRepo(t);
-  fs.rmSync(worktree, { recursive: true, force: true });
-
-  const result = await manageWorktree({ action: "discard", cwd: repo, worktreeBranch: branch });
-
-  assert.equal(result.success, true, result.message);
-  assert.equal(await branchExists(repo, branch), false);
-  assert.equal(
-    (await git(repo, ["worktree", "list", "--porcelain"])).includes(worktree.replace(/\\/g, "/")),
-    false,
-  );
-});
-
-test("pruneOrphanWorktrees sweeps agy-* directories that no running run owns", async (t) => {
-  const { repo } = await makeLegacyRepo(t);
-  const stamp = `${process.pid}-${Date.now().toString(36)}`;
-  const activeId = `test-keep-${stamp}`;
-  const finishedId = `test-done-${stamp}`;
-  const strayId = `test-stray-${stamp}`;
-  const foreign = path.join(repo, ".worktrees", "not-a-run");
-
-  const worktreesRoot = path.join(repo, ".worktrees");
-  const activePath = path.join(worktreesRoot, `agy-${activeId}`);
-  const finishedPath = path.join(worktreesRoot, `agy-${finishedId}`);
-  const strayPath = path.join(worktreesRoot, `agy-${strayId}`);
-
-  await git(repo, ["worktree", "add", "-b", `hermes/agy-${activeId}`, activePath, "HEAD"]);
-  await git(repo, ["worktree", "add", "-b", `hermes/agy-${finishedId}`, finishedPath, "HEAD"]);
-  // A crashed dispatch: the directory survives with no run record pointing at it.
-  makeOrphan(repo, strayId);
-  fs.mkdirSync(foreign, { recursive: true });
-
-  await writeRunState({
-    status: "running",
-    runId: activeId,
-    sessionName: "s",
-    worktreePath: activePath,
-    branch: `hermes/agy-${activeId}`,
-    startedAt: Date.now(),
-  });
-  t.after(() => clearRunState(activeId));
-
-  const removed = await pruneOrphanWorktrees(repo);
-
-  // Three orphans: the fixture's own worktree, the finished run's registered one and the stray.
-  // The active run's worktree and the directory that is not a bridge worktree both survive.
-  assert.equal(removed, 3, `expected every unowned agy-* directory to go, removed ${removed}`);
-  assert.equal(fs.existsSync(activePath), true, "a running run's worktree must never be swept");
-  assert.equal(fs.existsSync(finishedPath), false, "a worktree with no running run is an orphan");
-  assert.equal(fs.existsSync(strayPath), false, "a directory with no run record is an orphan");
-  assert.equal(fs.existsSync(foreign), true, "only agy-* directories belong to the bridge");
-
-  // git prints porcelain paths with forward slashes on every platform.
-  const slashed = (value: string): string => value.replace(/\\/g, "/");
-  const registered = await git(repo, ["worktree", "list", "--porcelain"]);
-  assert.equal(registered.includes(slashed(finishedPath)), false, "the swept worktree's record must be pruned");
-  assert.equal(registered.includes(slashed(activePath)), true, "the active worktree must stay registered");
-  assert.equal(fs.readFileSync(path.join(activePath, "README.md"), "utf8"), "# fixture\n");
-  // The branch is the only surviving copy of the swept work: the sweep must never delete it.
-  assert.equal(await branchExists(repo, `hermes/agy-${finishedId}`), true);
-  assert.equal(await branchExists(repo, `hermes/agy-${activeId}`), true);
-});
-
-test("pruneOrphanWorktrees sweeps the repository root when called from a subdirectory", async (t) => {
-  const { repo } = await makeLegacyRepo(t);
-  const stray = path.join(repo, ".worktrees", `agy-test-stray-${process.pid}-${Date.now().toString(36)}`);
-  fs.mkdirSync(stray, { recursive: true });
-  const nested = path.join(repo, "src", "deep");
-  fs.mkdirSync(nested, { recursive: true });
-
-  const removed = await pruneOrphanWorktrees(nested);
-
-  // The stray plus the fixture's own worktree, both found from above the caller's cwd.
-  assert.equal(removed, 2, `expected the sweep to run at the repo root, removed ${removed}`);
-  assert.equal(fs.existsSync(stray), false);
-});
-
-test("pruneOrphanWorktrees is a no-op on a repository that never dispatched", async (t) => {
-  const { repo } = await makeRepo(t);
-  assert.equal(await pruneOrphanWorktrees(repo), 0);
 });
 
 test("a created session is named with the run id so a reused name cannot attach to an old session", async (t) => {
@@ -2377,6 +1840,109 @@ test("clampedReasoningWarning only fires when the provider changed the level", (
     clampedReasoningWarning("ultra", { model: "m", provider: "p", reasoningEffortWire: "xhigh" }),
     "reasoning 'ultra' is sent as 'xhigh' on m (p): the provider clamps the requested level.",
   );
+});
+
+test("a create-mode dispatch probes the session mid-run for a clamped reasoning warning", async (t) => {
+  const runId = `clamp-create-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, { sleepMs: 900 });
+  t.after(() => clearRunState(runId));
+  let probed = 0;
+
+  const outcome = await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts.",
+    reasoning: "ultra",
+    sessionProbe: async (sessionId) => {
+      probed += 1;
+      return {
+        reasoning: null,
+        model: DEFAULT_MODEL,
+        provider: "opencode-go",
+        fallbackActive: false,
+        known: true,
+        tipSessionId: sessionId,
+        compactionCount: 0,
+        compactionSummary: null,
+        lastAssistantSummary: null,
+        activeSubagents: 0,
+        reasoningEffort: "ultra",
+        reasoningEffortWire: "xhigh",
+      };
+    },
+    runId,
+    fastWaitSeconds: 0.2,
+  });
+  assert.ok("waitCommand" in outcome);
+  for (let attempt = 0; attempt < 100 && readRunState(runId)?.status !== "completed"; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const settled = readRunState(runId)?.result as { warning?: string } | undefined;
+  assert.equal(probed >= 1, true, "the mid-run probe must use the injected sessionProbe");
+  assert.match(settled?.warning ?? "", /reasoning 'ultra' is sent as 'xhigh'/);
+  const log = fs.readFileSync(runLogPath(runId), "utf8");
+  assert.match(log, /^\[Hermes:Warn\] reasoning 'ultra' is sent as 'xhigh'/m);
+});
+
+test("a resumed session's own reasoning level is not compared against the default", async (t) => {
+  const runId = `clamp-resume-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t);
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts.",
+    resumeSessionId: "sess-medium",
+    sessionProbe: async (sessionId) => ({
+      reasoning: null,
+      model: DEFAULT_MODEL,
+      provider: "opencode-go",
+      fallbackActive: false,
+      known: true,
+      tipSessionId: sessionId,
+      compactionCount: 0,
+      compactionSummary: null,
+      lastAssistantSummary: null,
+      activeSubagents: 0,
+      reasoningEffort: "medium",
+      reasoningEffortWire: "medium",
+    }),
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.success, true, result.message);
+  assert.equal(result.warning, null, `a session at its own level is not clamped: ${result.warning}`);
+});
+
+test("an unverified attribution keeps the warning it already carried", async (t) => {
+  const runId = `unverified-warn-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, { usage: null });
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts.",
+    resumeSessionId: "sess-unverified-warn",
+    sessionProbe: async (sessionId) => ({
+      reasoning: null,
+      model: DEFAULT_MODEL,
+      provider: "opencode-go",
+      fallbackActive: false,
+      known: true,
+      tipSessionId: sessionId,
+      compactionCount: 0,
+      compactionSummary: null,
+      lastAssistantSummary: null,
+      activeSubagents: 0,
+      reasoningEffort: "ultra",
+      reasoningEffortWire: "xhigh",
+    }),
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.success, false);
+  assert.match(result.warning ?? "", /Could not verify which model answered/);
+  assert.match(result.warning ?? "", /reasoning 'ultra' is sent as 'xhigh'/);
+  assert.match(result.message, /Dispatch unverified/);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -2622,7 +2188,124 @@ test("cancel kills a running verification and leaves no post-cancel edit behind"
   assert.equal(await git(repo, ["status", "--porcelain"]), "", "no post-cancel edit may survive in the checkout");
 });
 
-test("apply and discard still refuse a live run, naming cancel as the way out", async (t) => {
+test("cancel aborts without touching the checkout when the Gateway session is not idle, then a retry reverts it", async (t) => {
+  const runId = `cancel-gw-${process.pid}-${Date.now().toString(36)}`;
+  const sessionId = "sess-cancel-gw";
+  const { repo, bridgeScenarioPath } = await makeDispatchRepo(t, { sessionId });
+  t.after(() => clearRunState(runId));
+
+  const baselineTreeSha = (await captureWorkingTreeSnapshot(repo)).treeSha;
+  fs.writeFileSync(path.join(repo, "auto-applied.ts"), "export const autoApplied = true;\n", "utf8");
+  await writeRunState({
+    status: "running",
+    runId,
+    sessionName: "s",
+    repoRoot: repo,
+    baselineTreeSha,
+    sessionId,
+    startedAt: Date.now(),
+    workerPid: process.pid,
+  });
+  fs.writeFileSync(
+    bridgeScenarioPath,
+    JSON.stringify({
+      interrupt_session: { sessionId, gateway: "online", interrupted: false, idle: false, reason: "still_running" },
+    }),
+    "utf8",
+  );
+
+  const first = await manageWorktree({ action: "cancel", cwd: repo, runHandle: `agy-${runId}` });
+  assert.equal(first.success, false, first.message);
+  assert.match(first.message, /did not go idle \(still_running\)/);
+  assert.match(first.message, /left untouched/);
+  assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), true, "a failed cancel must not revert");
+  const kept = readRunState(runId);
+  assert.equal(kept?.baselineTreeSha, baselineTreeSha, "the run record survives for the retry");
+  assert.equal(kept?.sessionId, sessionId, "the session id survives for the retry");
+
+  fs.writeFileSync(
+    bridgeScenarioPath,
+    JSON.stringify({
+      interrupt_session: { sessionId, gateway: "online", interrupted: true, idle: true, reason: "interrupted" },
+    }),
+    "utf8",
+  );
+
+  const retry = await manageWorktree({ action: "cancel", cwd: repo, runHandle: `agy-${runId}` });
+  assert.equal(retry.success, true, retry.message);
+  assert.match(retry.message, /Cancelled run/);
+  assert.match(retry.message, new RegExp(`Interrupted Gateway session ${sessionId}\\.`));
+  assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false, "the retry reverts the checkout");
+  assert.equal(await git(repo, ["status", "--porcelain"]), "");
+});
+
+test("cancel reports the Gateway session it interrupted and reverts the checkout", async (t) => {
+  const runId = `cancel-gw-ok-${process.pid}-${Date.now().toString(36)}`;
+  const sessionId = "sess-cancel-gw-ok";
+  const { repo, bridgeScenarioPath } = await makeDispatchRepo(t, { sessionId });
+  t.after(() => clearRunState(runId));
+
+  const baselineTreeSha = (await captureWorkingTreeSnapshot(repo)).treeSha;
+  fs.writeFileSync(path.join(repo, "auto-applied.ts"), "export const autoApplied = true;\n", "utf8");
+  await writeRunState({
+    status: "running",
+    runId,
+    sessionName: "s",
+    repoRoot: repo,
+    baselineTreeSha,
+    sessionId,
+    startedAt: Date.now(),
+    workerPid: process.pid,
+  });
+  fs.writeFileSync(
+    bridgeScenarioPath,
+    JSON.stringify({
+      interrupt_session: { sessionId, gateway: "online", interrupted: true, idle: true, reason: "interrupted" },
+    }),
+    "utf8",
+  );
+
+  const cancelled = await manageWorktree({ action: "cancel", cwd: repo, runHandle: `agy-${runId}` });
+  assert.equal(cancelled.success, true, cancelled.message);
+  assert.match(cancelled.message, new RegExp(`Interrupted Gateway session ${sessionId}\\.`));
+  assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false, "the cancelled run's work is reverted");
+  assert.equal(await git(repo, ["status", "--porcelain"]), "");
+});
+
+test("the wait CLI leaves a cancelled run record in place for a cancel retry", async (t) => {
+  const runId = `wait-cancel-${process.pid}-${Date.now().toString(36)}`;
+  t.after(() => clearRunState(runId));
+
+  await writeRunState({
+    status: "completed",
+    runId,
+    sessionName: "s",
+    repoRoot: "/repo",
+    baselineTreeSha: "tree-baseline",
+    sessionId: "sess-wait-cancel",
+    startedAt: Date.now() - 1_000,
+    result: {
+      success: false,
+      cancelled: true,
+      message: "Cancelled: the run's process tree was stopped.",
+      timedOut: false,
+    },
+  });
+
+  const output = await run(process.execPath, ["--import", "tsx", "src/wait.ts", runId], {
+    cwd: path.resolve(import.meta.dirname, ".."),
+    timeoutMs: 20_000,
+  });
+  assert.equal(output.code, 1, output.stderr);
+  assert.ok(output.stdout.includes(formatFailedSentinel(runId)), output.stdout);
+  assert.match(output.stdout, /Cancelled: the run's process tree was stopped\./);
+  const kept = readRunState(runId);
+  assert.ok(kept, "the cancelled record must survive the waiter");
+  assert.equal(kept.baselineTreeSha, "tree-baseline");
+  assert.equal(kept.sessionId, "sess-wait-cancel");
+});
+
+test("discard still refuses a live run, naming cancel as the way out", async (t) => {
   const runId = `live-${process.pid}-${Date.now().toString(36)}`;
   const { repo } = await makeRepo(t);
   t.after(() => clearRunState(runId));
@@ -2637,12 +2320,10 @@ test("apply and discard still refuse a live run, naming cancel as the way out", 
     workerPid: process.pid,
   });
 
-  for (const action of ["apply", "discard"] as const) {
-    const refused = await manageWorktree({ action, cwd: repo, runHandle: `agy-${runId}` });
-    assert.equal(refused.success, false, `${action} must not touch a live run`);
-    assert.match(refused.message, /still actively executing/);
-    assert.match(refused.message, /cancel/);
-  }
+  const refused = await manageWorktree({ action: "discard", cwd: repo, runHandle: `agy-${runId}` });
+  assert.equal(refused.success, false, "discard must not touch a live run");
+  assert.match(refused.message, /still actively executing/);
+  assert.match(refused.message, /cancel/);
 });
 
 test("a crashed run is still discardable, because its worker pid no longer answers", async (t) => {

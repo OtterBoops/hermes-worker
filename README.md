@@ -20,8 +20,7 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
 | `hermes_dispatch` | Run a task on Hermes directly in the repository checkout Antigravity has open. Snapshots the working tree before and after the run and returns the diff of exactly what Hermes changed, the session id, tool summary, DeepSeek reasoning and any staged memory writes. Multi-turn via `conversationId`, `resumeSessionId`, `newSession` and `maxCompacts`; `verifyCommand` feeds a failing check back as the next turn's task. |
 | `hermes_pending_writes` | `list` / `preview` / `diagnose` / `salvage` / `approve` / `reject` against Hermes' `write_approval` queue. |
 | `hermes_inspect_memory` | `MEMORY.md` / `USER.md` contents, entry counts and character usage, gate state, queue depth. |
-| `hermes_worktree_action` | `discard` reverts the checkout to the tree the run started from, scoped to the run's own changes; `cancel` stops a live run's process tree, interrupts its Hermes Gateway turn and waits for the session to go idle, then reverts the same way. `apply` is legacy only: a snapshot run is already in the checkout, so it refuses. |
-| `hermes_prune_worktrees` | Sweep legacy `.worktrees/agy-*` directories no running run owns, and prune git's worktree records. Dispatches no longer create worktrees; a running run's worktree and every branch are left untouched. |
+| `hermes_worktree_action` | `discard` reverts the checkout to the tree the run started from, scoped to the run's own changes; `cancel` stops a live run's process tree, interrupts its Hermes Gateway turn and waits for the session to go idle, then reverts the same way. |
 | `hermes_list_sessions` | Recent Hermes sessions, optionally scoped to a project path. |
 
 ## How a dispatch runs
@@ -109,7 +108,8 @@ else process discovery). Either row is omitted when the probe finds nothing.
 The sentinel is emitted on every path — success, failure, timeout and crash — so a caller can tail
 the command instead of guessing a timeout. `<<<HERMES_DISPATCH_FAILED:<runId>>>` replaces the
 `COMPLETE` form when the run did not succeed. Both the log and the state file are pruned when the
-wait CLI finishes.
+wait CLI finishes, except a cancelled run's record: it is kept so a retry of `cancel` can still
+interrupt the Gateway and revert the checkout.
 
 ## Requirements
 
@@ -134,7 +134,7 @@ Add to `.gemini/config/mcp_config.json`:
 ```
 
 `scripts/mcp-probe.mjs` performs a handshake, lists the tools, calls the read-only ones and checks
-that the worktree guard refuses a branch this bridge never created:
+that the worktree guard refuses an unknown run handle:
 
 ```bash
 node scripts/mcp-probe.mjs D:/Code/OtterBoops/hermes-worker/dist/index.js D:/Code/OtterBoops/hermes-worker

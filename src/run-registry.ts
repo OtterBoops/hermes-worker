@@ -29,9 +29,6 @@ export interface RunState {
   conversationId?: string;
   /** Blocked paths on disk before the run, fingerprinted so a cancel can tell created from caller-owned. */
   blockedBefore?: Record<string, string>;
-  /** Legacy only: records written while dispatches ran in `.worktrees/agy-*` checkouts. */
-  worktreePath?: string;
-  branch?: string;
 }
 
 export const runStatePath = (runId: string): string => path.join(RUN_STATE_DIR, `${runId}.json`);
@@ -141,8 +138,6 @@ export const readRunState = (runId: string): RunState | null => {
     if (parsed.runId !== runId) return null;
     for (const field of [
       "sessionName",
-      "worktreePath",
-      "branch",
       "repoRoot",
       "baselineTreeSha",
       "initialTreeSha",
@@ -204,7 +199,7 @@ export const listActiveRuns = (): RunState[] => {
     if (entry === CONVERSATION_SESSIONS_FILE) continue;
     const state = readRunState(entry.slice(0, -".json".length));
     // An abandoned record is still `running` on disk but no process will ever complete it, so it
-    // must not keep a worktree alive in the status listing.
+    // must not appear as a live run in the status listing.
     if (state?.status === "running" && !isRunAbandoned(state)) active.push(state);
   }
 

@@ -6,7 +6,7 @@ Build a standalone TypeScript Model Context Protocol (MCP) server targeting **No
 
 1. **Strict Security Guardrails**: Zero access to `.env*`, credentials, keys, or remote homelab infrastructure (`hl`, `ottbox`, Arcane, Cloudflare). Local workstation Docker (`docker run`, `docker compose` for local tests) is permitted. Prompts are scanned for secrets before git is touched, and blocked paths are excluded from snapshots and refused if modified.
 2. **1:1 Project Auto-Binding**: Automatic resolution between Antigravity projects (`~/.gemini/config/projects/*.json` plus `conversation_summaries.db`) and Hermes projects (`<HERMES_HOME>/projects.db`), with auto-provisioning through `hermes project create` when a project is missing.
-3. **Snapshot-Based Runs in the Caller's Checkout**: Dispatches run directly in the repository checkout Antigravity has open, using `--in <repoRoot>` and the shared Hermes Gateway. The review boundary is a pair of git tree objects captured before and after the run through a throwaway index, so the caller's `.git/index` is untouched and no worktree or branch is created. `discard` and `cancel` revert only the run's own change set. Legacy `.worktrees/agy-*` runs from older workers remain supported through `apply`/`discard` compatibility and `hermes_prune_worktrees`.
+3. **Snapshot-Based Runs in the Caller's Checkout**: Dispatches run directly in the repository checkout Antigravity has open, using `--in <repoRoot>` and the shared Hermes Gateway. The review boundary is a pair of git tree objects captured before and after the run through a throwaway index, so the caller's `.git/index` is untouched and no worktree or branch is created. `discard` and `cancel` revert only the run's own change set.
 4. **Canonical `write_approval` & Staged Batch Salvage Engine**: Full integration with `<HERMES_HOME>/pending/{memory,skills}/*.json` (`list`, `preview`, `diagnose`, `salvage`, `approve`, `reject`) through Hermes' bundled Python runtime and `MemoryStore`.
 
 ---
@@ -41,7 +41,6 @@ Paths are resolved at runtime in `src/hermes-paths.ts`; no host-specific absolut
      - `hermes chat` is spawned with `--in <repoRoot>` and no `--worktree`.
      - After the run, a second snapshot and `diffTreeSnapshots` (`git diff --binary --no-renames <baseline> <after>`) produce the exact diff of the run's changes. Modified paths come from `git diff --name-only -z`, and a second status listing catches ignored paths outside the tree.
      - `restoreWorkingTreeSnapshot` restores files in the run's own change set from the baseline tree and deletes files the run added. `hermes_worktree_action action=discard`, `action=cancel`, and security-violation reverts use this scoped restore, so unrelated caller edits survive.
-     - A record written by an older worker may still name a `.worktrees/agy-<runId>` worktree and `hermes/agy-<runId>` branch. `manageWorktree` keeps legacy `apply`/`discard` support for those records, and `hermes_prune_worktrees` sweeps orphaned legacy directories that no active run owns.
 
 2. **Why `--query-file <path> --format stream-json` and `--source gui` Are Required**:
    - `--format stream-json` routes `hermes chat` through the persistent local Hermes Gateway daemon, so Hermes Desktop streams the turn live and background review work is not killed when the CLI client exits.
@@ -208,9 +207,9 @@ Exports:
 
 ---
 
-### 4.5 `src/hermes-cli.ts` - Dispatch Lifecycle, Snapshots & Legacy Worktree Support
+### 4.5 `src/hermes-cli.ts` - Dispatch Lifecycle & Snapshots
 
-Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSnapshot`, `diffTreeSnapshots`, `restoreWorkingTreeSnapshot`, `manageWorktree`, `pruneOrphanWorktrees`, `listHermesSessions`, `buildChatArgs`, `execHermes`, `runMetadata`, `raceFastWait`, and prompt helpers.
+Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSnapshot`, `diffTreeSnapshots`, `restoreWorkingTreeSnapshot`, `manageWorktree`, `listHermesSessions`, `buildChatArgs`, `execHermes`, `runMetadata`, `raceFastWait`, and prompt helpers.
 
 `dispatchHermesTask(options)` pipeline:
 1. **Guardrails**: `scanPromptForSecrets` rejects credential-looking prompts before git is touched. `injectWorkerBoundary` prepends the operational contract.
@@ -235,10 +234,7 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
    - A `running` answer includes `waitCommand`; the wait CLI tails the log live, then prints a telemetry table, one `<<<HERMES_DISPATCH_COMPLETE:<runId>>>` or `<<<HERMES_DISPATCH_FAILED:<runId>>>` sentinel, and the result summary/message.
 7. **`manageWorktree`**:
    - `discard` reverts the checkout to the tree the run started from, scoped to the run's own changes.
-   - `cancel` kills the live run's process tree, waits for quiescence, settles the run state, interrupts the run's Hermes Gateway session (`session.interrupt`, waiting for the session to go idle) and then reverts the same way. If the Gateway is reachable but the session does not go idle, cancel fails without touching the checkout.
-   - `apply` is legacy-only for snapshot runs and refuses with an explanation; legacy `.worktrees/agy-*` records can still be applied or discarded through the same handle.
-8. **`pruneOrphanWorktrees`**:
-   - Sweeps legacy `<repo>/.worktrees/agy-*` directories not owned by a running run, then prunes git worktree records. Running runs' worktrees and branches are left untouched.
+   - `cancel` kills the live run's process tree, waits for quiescence, settles the run state, interrupts the run's Hermes Gateway session (`session.interrupt`, waiting for the session to go idle) and then reverts the same way. If the session does not go idle or its idle state cannot be confirmed, cancel fails without touching the checkout so it can be retried.
 
 ---
 
@@ -255,13 +251,12 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
 
 ### 4.7 `src/index.ts` - MCP Server Entrypoint
 
-Registers the MCP server (`name: "hermes-worker"`, `version: "1.0.0"`) over `StdioServerTransport` with six tools:
+Registers the MCP server (`name: "hermes-worker"`, `version: "1.0.0"`) over `StdioServerTransport` with five tools:
 1. `hermes_dispatch`
 2. `hermes_pending_writes`
 3. `hermes_inspect_memory`
 4. `hermes_worktree_action`
-5. `hermes_prune_worktrees`
-6. `hermes_list_sessions` (queries Hermes' session store for recent sessions, optionally filtered by project path).
+5. `hermes_list_sessions` (queries Hermes' session store for recent sessions, optionally filtered by project path).
 
 ---
 
@@ -271,7 +266,7 @@ Use Node's native test runner (`node:test` and `node:assert/strict`). Ensure all
 
 1. **`tests/guardrails.test.ts`**: blocked path patterns, path escape/symlink checks, prompt secret scanning, and boundary injection.
 2. **`tests/project-binding.test.ts`**: URI normalization and Antigravity-to-Hermes project resolution.
-3. **`tests/hermes-cli.test.ts`**: snapshot capture/diff/restore, dispatch lifecycle, verify command handling, session continuation, cancellation, legacy worktree actions, and orphan sweeping.
+3. **`tests/hermes-cli.test.ts`**: snapshot capture/diff/restore, dispatch lifecycle, verify command handling, session continuation, cancellation, and worktree handle validation.
 4. **`tests/wait-telemetry.test.ts`**: wait CLI telemetry rendering, sentinels, exit codes, timeout/missing/abandoned records, and live log tailing.
 5. **`tests/memory-manager.test.ts`**, **`tests/python-bridge.test.ts`**: `MemoryStore` inspection, pending-write diagnosis/salvage, and bridge records.
 6. **`tests/exec.test.ts`**, **`tests/hermes-paths.test.ts`**, **`tests/log-tail.test.ts`**, **`tests/run-log.test.ts`**, **`tests/run-registry.test.ts`**, **`tests/quota-probe.test.ts`**: supporting module behavior.
