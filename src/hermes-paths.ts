@@ -42,6 +42,39 @@ export const readHermesEnv = (name: string): string | null => {
   return null;
 };
 
+/**
+ * Read `model.provider` from Hermes' config.yaml without pulling in a YAML parser.
+ * Returns null if the file is missing or no active provider line sits under `model:`.
+ */
+export const readHermesConfigProvider = (
+  configPath: string = path.join(hermesHome(), "config.yaml"),
+): string | null => {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(configPath, "utf8");
+  } catch {
+    return null;
+  }
+  let inModel = false;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    if (indent === 0) {
+      inModel = /^model\s*:/.test(trimmed);
+      continue;
+    }
+    if (!inModel) continue;
+    const match = /^provider\s*:\s*(.+)$/.exec(trimmed);
+    if (!match) continue;
+    // Strip inline comments only outside quotes, then unwrap a matched quote pair.
+    const rawValue = match[1].trim().replace(/\s+#.*$/, "");
+    const value = rawValue.replace(/^(["'])(.*)\1$/, "$2").trim();
+    return value.length > 0 ? value : null;
+  }
+  return null;
+};
+
 export const hermesExe = (): string => {
   const override = process.env.HERMES_BIN?.trim();
   if (override) return override;

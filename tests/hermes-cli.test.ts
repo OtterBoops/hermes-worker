@@ -3971,3 +3971,60 @@ test("a previous turn's usage ledger is not read as the next turn's detach proof
   assert.equal(result.success, false);
   assert.match(result.warning ?? "", /detached early/i);
 });
+
+test("dispatchHermesTask quota gate is opt-in and can still be bypassed with ignoreQuotaPace", async (t) => {
+  const previousCap = process.env.HERMES_MAX_MONTHLY_PACE_PCT;
+  const previousGate = process.env.HERMES_QUOTA_GATE;
+  delete process.env.HERMES_MAX_MONTHLY_PACE_PCT;
+  delete process.env.HERMES_QUOTA_GATE;
+  t.after(() => {
+    if (previousCap === undefined) delete process.env.HERMES_MAX_MONTHLY_PACE_PCT;
+    else process.env.HERMES_MAX_MONTHLY_PACE_PCT = previousCap;
+    if (previousGate === undefined) delete process.env.HERMES_QUOTA_GATE;
+    else process.env.HERMES_QUOTA_GATE = previousGate;
+  });
+
+  const resetsAt = new Date(Date.now() + 21 * 24 * 60 * 60 * 1000).toISOString();
+  const hotProbe = async () => ({
+    windows: [{ window: "monthly", usedPercent: 51, resetsAt }],
+  });
+
+  const notARepo = fs.mkdtempSync(path.join(os.tmpdir(), "hw-pace-opt-in-"));
+  t.after(() => fs.rmSync(notARepo, { recursive: true, force: true }));
+
+  // Default (opt-in off): hot probe does not block dispatch.
+  await assert.rejects(
+    () =>
+      dispatchHermesTask({
+        cwd: notARepo,
+        prompt: "Refactor foo.",
+        quotaProbe: hotProbe,
+      }),
+    /not (?:inside )?a git repository/i,
+  );
+
+  // Explicit opt-in refuses before touching git.
+  await assert.rejects(
+    () =>
+      dispatchHermesTask({
+        cwd: notARepo,
+        prompt: "Refactor foo.",
+        enforceQuotaGate: true,
+        quotaProbe: hotProbe,
+      }),
+    /Refused to dispatch: OpenCode Go monthly pace is 170%.*cap is 110%/,
+  );
+
+  // Explicit bypass still wins even when opt-in is enabled.
+  await assert.rejects(
+    () =>
+      dispatchHermesTask({
+        cwd: notARepo,
+        prompt: "Refactor foo.",
+        enforceQuotaGate: true,
+        ignoreQuotaPace: true,
+        quotaProbe: hotProbe,
+      }),
+    /not (?:inside )?a git repository/i,
+  );
+});

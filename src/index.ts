@@ -43,9 +43,10 @@ server.registerTool(
       "live, then prints a telemetry table (duration, tools, subagents, model, tokens, cost), one " +
       "sentinel line ('<<<HERMES_DISPATCH_COMPLETE:<runId>>>', or " +
       "'<<<HERMES_DISPATCH_FAILED:<runId>>>' when the run did not succeed) and the result message. " +
-      "The run is pinned to deepseek-v4.1-flash via the opencode-go provider; if the Go allowance is " +
-      "exhausted, the dispatch fails closed (success: false, modelFallback: true) and the checkout is " +
-      "reverted instead of silently landing on a fallback model.",
+      "The run defaults to deepseek-v4.1-flash on the active provider from Hermes config.yaml " +
+      "(model.provider, falling back to opencode-go, or overridden with provider); if the active " +
+      "provider falls back unexpectedly, the dispatch fails closed (success: false, modelFallback: true) " +
+      "and the checkout is reverted instead of silently landing on a fallback model.",
     inputSchema: {
       prompt: z
         .string()
@@ -102,6 +103,13 @@ server.registerTool(
         .max(10)
         .optional()
         .describe("Turn budget for the verifyCommand loop (default 3, clamped to 1..10)."),
+      provider: z
+        .string()
+        .optional()
+        .describe(
+          "Provider override for a new session (e.g. 'opencode-go', 'openrouter'). Defaults to " +
+            "Hermes config.yaml model.provider, falling back to opencode-go.",
+        ),
       model: z
         .string()
         .optional()
@@ -137,6 +145,22 @@ server.registerTool(
         .describe(
           "Return the diff body (default true). The changes are in the checkout either way; turn " +
             "this off when only the file list is needed.",
+        ),
+      enforceQuotaGate: z
+        .boolean()
+        .optional()
+        .describe(
+          "Opt in to running the active provider's pre-flight quota gate (default false; or set " +
+            "HERMES_QUOTA_GATE=1). Unknown providers are never guessed and always skip cleanly.",
+        ),
+      ignoreQuotaPace: z
+        .boolean()
+        .optional()
+        .describe(
+          "Bypass the active provider's pre-flight quota gate even when enforceQuotaGate or " +
+            "HERMES_QUOTA_GATE is enabled (opencode-go monthly pace cap 110% via " +
+            "HERMES_MAX_MONTHLY_PACE_PCT; openrouter free daily quota / paid key budget floor via " +
+            "HERMES_OPENROUTER_MIN_REMAINING_USD).",
         ),
     },
   },

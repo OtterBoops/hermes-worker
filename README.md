@@ -111,6 +111,23 @@ the command instead of guessing a timeout. `<<<HERMES_DISPATCH_FAILED:<runId>>>`
 wait CLI finishes, except a cancelled run's record: it is kept so a retry of `cancel` can still
 interrupt the Gateway and revert the checkout.
 
+## Quota providers & gates
+
+Pre-flight quota warnings and refusals are **opt-in**: dispatches do not probe or refuse unless
+`enforceQuotaGate: true` or `HERMES_QUOTA_GATE=1|true|yes|on` is set (`ignoreQuotaPace: true`
+always overrides). The active provider is auto-detected from the resumed session's frozen
+`provider`, else `options.provider`, else Hermes `config.yaml` `model.provider`, falling back to
+`opencode-go`.
+
+- Each verified provider lives in its own module under `src/quota-providers/` and is registered in
+  the static `QUOTA_PROVIDERS` map in `src/quota-providers/index.ts`.
+- **Never guess providers:** do not write speculative usage endpoints, payload parsers, or
+  free-model naming patterns from docs or assumptions alone. Only add a provider probe after
+  verifying it against a live response (or a captured sample). Unknown and unverified providers
+  return `null` from `getQuotaProvider()` and fail open with no network calls and no fake metrics.
+- Free models (`-free` on `opencode-go`, `:free` or `openrouter/free` on `openrouter`) skip paid
+  pace/spend gates.
+
 ## Requirements
 
 - Node 26 (uses `node:sqlite`).

@@ -6,16 +6,28 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {
+  DEFAULT_MAX_MONTHLY_PACE_PCT,
+  evaluateMonthlyPace,
+  evaluateOpenRouterGate,
   formatOpenCodeQuota,
+  formatOpenRouterKeyInfo,
   formatProviderPool,
   formatQuota,
+  getQuotaProvider,
+  isOpenCodeFreeModel,
+  isOpenRouterFreeModel,
+  openCodeGoProvider,
   probeAntigravityQuota,
   probeOpenCodeQuota,
+  probeOpenRouterKey,
   readProviderPool,
+  resolveMaxMonthlyPacePct,
   type OpenCodeQuota,
+  type OpenRouterKeyInfo,
   type ProviderPool,
   type QuotaBucket,
 } from "../src/quota-probe.js";
+import { readHermesConfigProvider } from "../src/hermes-paths.js";
 
 const SEPARATOR = " \u00b7 ";
 const QUOTA_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
@@ -611,4 +623,217 @@ test("probeOpenCodeQuota falls back to Hermes' own .env when the process env is 
   const quota = await probeOpenCodeQuota({ openCodeUrl: url, timeoutMs: 2000 });
   assert.ok(quota, "the .env key must be picked up");
   assert.deepEqual(seen, ["Bearer oc_sk_from_file"]);
+});
+
+test("evaluateMonthlyPace blocks above cap and ignores day-1 spikes or missing windows", () => {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const nowMs = Date.parse("2026-12-23T14:00:00.000Z");
+
+  // 51% used with 21 days remaining (9 elapsed out of 30) -> 170% projected pace.
+  const hot: OpenCodeQuota = {
+    windows: [{ window: "monthly", usedPercent: 51, resetsAt: new Date(nowMs + 21 * dayMs).toISOString() }],
+  };
+  const blocked = evaluateMonthlyPace(hot, { nowMs });
+  assert.ok(blocked);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.maxPacePct, DEFAULT_MAX_MONTHLY_PACE_PCT);
+  assert.equal(Math.round(blocked.projectedPercent), 170);
+
+  // 30% used with 21 days remaining -> 100% pace, allowed under the 110% default.
+  const steady: OpenCodeQuota = {
+    windows: [{ window: "monthly", usedPercent: 30, resetsAt: new Date(nowMs + 21 * dayMs).toISOString() }],
+  };
+  const allowed = evaluateMonthlyPace(steady, { nowMs });
+  assert.ok(allowed);
+  assert.equal(allowed.allowed, true);
+  assert.equal(Math.round(allowed.projectedPercent), 100);
+
+  // Inside the first 24h of a cycle, linear extrapolation is skipped.
+  const dayOne: OpenCodeQuota = {
+    windows: [{ window: "monthly", usedPercent: 5, resetsAt: new Date(nowMs + 29.5 * dayMs).toISOString() }],
+  };
+  assert.equal(evaluateMonthlyPace(dayOne, { nowMs }), null);
+
+  // Missing monthly window or bad reset timestamp fails open (null).
+  assert.equal(evaluateMonthlyPace(null, { nowMs }), null);
+  assert.equal(
+    evaluateMonthlyPace({ windows: [{ window: "weekly", usedPercent: 95, resetsAt: new Date(nowMs + 2 * dayMs).toISOString() }] }, { nowMs }),
+    null,
+  );
+  assert.equal(
+    evaluateMonthlyPace({ windows: [{ window: "monthly", usedPercent: 90, resetsAt: "not-a-date" }] }, { nowMs }),
+    null,
+  );
+});
+
+test("resolveMaxMonthlyPacePct uses default on blank or invalid values", () => {
+  assert.equal(resolveMaxMonthlyPacePct(undefined), DEFAULT_MAX_MONTHLY_PACE_PCT);
+  assert.equal(resolveMaxMonthlyPacePct(""), DEFAULT_MAX_MONTHLY_PACE_PCT);
+  assert.equal(resolveMaxMonthlyPacePct("abc"), DEFAULT_MAX_MONTHLY_PACE_PCT);
+  assert.equal(resolveMaxMonthlyPacePct("0"), DEFAULT_MAX_MONTHLY_PACE_PCT);
+  assert.equal(resolveMaxMonthlyPacePct("135"), 135);
+});
+
+test("openCodeGoProvider skips monthly pace gate for free models", async () => {
+  assert.equal(isOpenCodeFreeModel("subq-savant-1.4-free"), true);
+  assert.equal(isOpenCodeFreeModel("deepseek-v4.1-flash"), false);
+  let probed = false;
+  const verdict = await openCodeGoProvider.checkGate({
+    model: "subq-savant-1.4-free",
+    quotaProbe: async () => {
+      probed = true;
+      return null;
+    },
+  });
+  assert.deepEqual(verdict, { allowed: true });
+  assert.equal(probed, false);
+});
+
+test("getQuotaProvider resolves registered providers case-insensitively and skips unknown ones", () => {
+  assert.equal(getQuotaProvider("opencode-go")?.id, "opencode-go");
+  assert.equal(getQuotaProvider("  OpenRouter ")?.id, "openrouter");
+  assert.equal(getQuotaProvider("anthropic"), null);
+  assert.equal(getQuotaProvider(""), null);
+  assert.equal(getQuotaProvider(null), null);
+});
+
+test("openrouter helpers classify free models, format key telemetry, and gate free/paid quotas", () => {
+  assert.equal(isOpenRouterFreeModel("meta-llama/llama-3.3-70b-instruct:free"), true);
+  assert.equal(isOpenRouterFreeModel("openrouter/free"), true);
+  assert.equal(isOpenRouterFreeModel("deepseek/deepseek-chat"), false);
+  assert.equal(isOpenRouterFreeModel(undefined), false);
+
+  const freeWithQuota: OpenRouterKeyInfo = {
+    isFreeTier: false,
+    usage: 0,
+    limit: 0,
+    limitRemaining: 0,
+    resetInterval: "daily",
+    resetsAt: "2026-12-24T00:00:00.000Z",
+    freeDailyRequests: { used: 12, limit: 1000, remaining: 988 },
+    label: "free-only-key",
+  };
+  assert.deepEqual(
+    evaluateOpenRouterGate(freeWithQuota, { model: "google/gemma-3-27b-it:free" }),
+    { allowed: true },
+  );
+  assert.equal(
+    formatOpenRouterKeyInfo(freeWithQuota, "google/gemma-3-27b-it:free"),
+    "free 988/1000 left",
+  );
+
+  const exhaustedFree: OpenRouterKeyInfo = {
+    ...freeWithQuota,
+    freeDailyRequests: { used: 1000, limit: 1000, remaining: 0 },
+  };
+  const freeBlocked = evaluateOpenRouterGate(exhaustedFree, { model: "openrouter/free" });
+  assert.ok(freeBlocked);
+  assert.equal(freeBlocked.allowed, false);
+  assert.match(freeBlocked.reason ?? "", /1000\/1000 used/);
+
+  const exhaustedPaid: OpenRouterKeyInfo = {
+    isFreeTier: false,
+    usage: 10,
+    limit: 10,
+    limitRemaining: 0,
+    resetInterval: "daily",
+    resetsAt: "2026-12-24T00:00:00.000Z",
+    freeDailyRequests: null,
+    label: "paid-key",
+  };
+  const blocked = evaluateOpenRouterGate(exhaustedPaid, { model: "anthropic/claude-sonnet-4" });
+  assert.ok(blocked);
+  assert.equal(blocked.allowed, false);
+  assert.match(blocked.reason ?? "", /\$0\.00 of \$10\.00/);
+  assert.match(blocked.reason ?? "", /resets 2026-12-24T00:00:00\.000Z/);
+  assert.equal(formatOpenRouterKeyInfo(exhaustedPaid, "anthropic/claude-sonnet-4"), "$0.00 left of $10.00");
+
+  const uncapped: OpenRouterKeyInfo = {
+    isFreeTier: false,
+    usage: 4.25,
+    limit: null,
+    limitRemaining: null,
+    resetInterval: null,
+    resetsAt: null,
+    freeDailyRequests: null,
+    label: "main",
+  };
+  assert.deepEqual(evaluateOpenRouterGate(uncapped, { model: "openai/gpt-4.1" }), { allowed: true });
+  assert.equal(formatOpenRouterKeyInfo(uncapped, "openai/gpt-4.1"), "$4.25 used");
+  assert.equal(formatOpenRouterKeyInfo(uncapped, "meta-llama/llama-3.3-70b-instruct:free"), "free model (1k/d tier)");
+  assert.equal(evaluateOpenRouterGate(null, { model: "openai/gpt-4.1" }), null);
+});
+
+test("probeOpenRouterKey parses /api/v1/key and fails open on missing key or non-200", async (t) => {
+  const seen: string[] = [];
+  let status = 200;
+  const server = http.createServer((req, res) => {
+    seen.push(`${req.method} ${req.url} ${req.headers.authorization ?? ""}`);
+    res.writeHead(status, { "Content-Type": "application/json" });
+    if (status !== 200) {
+      res.end(JSON.stringify({ error: { message: "forbidden" } }));
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        data: {
+          label: "sk-or-test",
+          is_free_tier: false,
+          usage: 2.5,
+          limit: 20,
+          limit_remaining: 17.5,
+          effective_budget: {
+            limit_usd: 15,
+            remaining_usd: 12.5,
+            reset_interval: "daily",
+            resets_at: "2026-12-24T00:00:00.000Z",
+          },
+          free_model_daily_requests: {
+            used: 4,
+            limit: 1000,
+            remaining: 996,
+          },
+        },
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const info = await probeOpenRouterKey({ openRouterUrl: url, openRouterKey: "sk-or-v1-test", timeoutMs: 2000 });
+  assert.deepEqual(info, {
+    isFreeTier: false,
+    usage: 2.5,
+    limit: 15,
+    limitRemaining: 12.5,
+    resetInterval: "daily",
+    resetsAt: "2026-12-24T00:00:00.000Z",
+    freeDailyRequests: { used: 4, limit: 1000, remaining: 996 },
+    label: "sk-or-test",
+  });
+  assert.deepEqual(seen, ["GET /api/v1/key Bearer sk-or-v1-test"]);
+
+  status = 403;
+  assert.equal(await probeOpenRouterKey({ openRouterUrl: url, openRouterKey: "sk-or-v1-test", timeoutMs: 2000 }), null);
+});
+
+test("readHermesConfigProvider reads active model.provider and ignores comments", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-config-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const configPath = path.join(dir, "config.yaml");
+  fs.writeFileSync(
+    configPath,
+    [
+      "other:",
+      "  provider: \"ignored\"",
+      "model:",
+      "  # provider: \"commented\"",
+      "  provider: \"openrouter\" # active",
+      "  default: \"deepseek/deepseek-chat\"",
+    ].join("\n"),
+    "utf8",
+  );
+  assert.equal(readHermesConfigProvider(configPath), "openrouter");
+  assert.equal(readHermesConfigProvider(path.join(dir, "missing.yaml")), null);
 });

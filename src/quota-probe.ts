@@ -2,8 +2,42 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isWindows, run } from "./exec.js";
-import { hermesHome, readHermesEnv } from "./hermes-paths.js";
+import { hermesHome } from "./hermes-paths.js";
 import { isPidAlive } from "./run-registry.js";
+import {
+  DEFAULT_PROBE_TIMEOUT_MS,
+  SEPARATOR,
+  asNullableText,
+  isRecord,
+  type Json,
+} from "./quota-providers/types.js";
+
+export {
+  DEFAULT_MAX_MONTHLY_PACE_PCT,
+  QUOTA_PROVIDERS,
+  evaluateMonthlyPace,
+  evaluateOpenRouterGate,
+  formatOpenCodeQuota,
+  formatOpenRouterKeyInfo,
+  getQuotaProvider,
+  isOpenCodeFreeModel,
+  isOpenRouterFreeModel,
+  openCodeGoProvider,
+  openRouterProvider,
+  probeOpenCodeQuota,
+  probeOpenRouterKey,
+  resolveMaxMonthlyPacePct,
+  resolveOpenRouterMinRemainingUsd,
+  type MonthlyPaceCheck,
+  type OpenCodeProbeOptions,
+  type OpenCodeQuota,
+  type OpenCodeUsageWindow,
+  type OpenRouterKeyInfo,
+  type OpenRouterProbeOptions,
+  type QuotaGateContext,
+  type QuotaGateVerdict,
+  type QuotaProvider,
+} from "./quota-providers/index.js";
 
 export interface ProviderKey {
   label: string;
@@ -31,16 +65,6 @@ export interface QuotaBucket {
   resetTime: string | null;
 }
 
-export interface OpenCodeUsageWindow {
-  window: string;
-  usedPercent: number;
-  resetsAt: string | null;
-}
-
-export interface OpenCodeQuota {
-  windows: OpenCodeUsageWindow[];
-}
-
 export interface AntigravityQuota {
   buckets: QuotaBucket[];
   source: "env" | "daemon" | "process";
@@ -55,22 +79,13 @@ export interface QuotaProbeOptions {
   /** OpenCode Go lives behind HTTPS, so tests point this at a loopback server. */
   openCodeUrl?: string;
   openCodeKey?: string;
+  openRouterUrl?: string;
+  openRouterKey?: string;
 }
 
-/** Middle dot, so every segment is one fixed separator apart regardless of which ones survive. */
-const SEPARATOR = " \u00b7 ";
-
-type Json = Record<string, unknown>;
-
 /** JSON.parse returns any; every field below is read defensively because auth.json is edited by hand. */
-const isRecord = (value: unknown): value is Json =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const asText = (value: unknown, fallback: string): string =>
   typeof value === "string" ? value : fallback;
-
-const asNullableText = (value: unknown): string | null =>
-  typeof value === "string" && value.length > 0 ? value : null;
 
 const asNumber = (value: unknown): number =>
   typeof value === "number" && Number.isFinite(value) ? value : 0;
@@ -180,7 +195,7 @@ export const formatQuota = (quota: AntigravityQuota | null): string | null => {
 };
 
 const QUOTA_METHOD = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
-const DEFAULT_TIMEOUT_MS = 600;
+const DEFAULT_TIMEOUT_MS = DEFAULT_PROBE_TIMEOUT_MS;
 /** A discovery spawn started with less than this left is killed at the deadline having read nothing. */
 const DISCOVERY_MIN_BUDGET_MS = 400;
 
@@ -390,70 +405,6 @@ export const probeAntigravityQuota = async (
 ): Promise<AntigravityQuota | null> => {
   try {
     return await probeLayers(options);
-  } catch {
-    return null;
-  }
-};
-
-const OPENCODE_USAGE_PATH = "/usage";
-const OPENCODE_DEFAULT_URL = "https://opencode.ai/zen/go/v1";
-
-/**
- * The Go usage payload is documented nowhere, so every window is read defensively and an
- * unrecognised shape yields null rather than a row of zeroes that reads as a real measurement.
- */
-const parseOpenCodeUsage = (payload: unknown): OpenCodeQuota | null => {
-  const usage = isRecord(payload) && isRecord(payload.usage) ? payload.usage : null;
-  if (!usage) return null;
-  const windows: OpenCodeUsageWindow[] = [];
-  for (const name of ["rolling", "weekly", "monthly"]) {
-    const block = usage[name];
-    if (!isRecord(block)) continue;
-    const percent = block.percent;
-    if (typeof percent !== "number" || !Number.isFinite(percent)) continue;
-    windows.push({
-      window: name,
-      usedPercent: percent,
-      resetsAt: asNullableText(block.resetsAt),
-    });
-  }
-  return windows.length > 0 ? { windows } : null;
-};
-
-export const formatOpenCodeQuota = (quota: OpenCodeQuota | null): string | null => {
-  if (!quota || quota.windows.length === 0) return null;
-  // Tightest first, matching the Antigravity row: the window about to bite is the one to read.
-  const tightest = [...quota.windows]
-    .sort((a, b) => b.usedPercent - a.usedPercent || a.window.localeCompare(b.window))
-    .slice(0, 2);
-  return tightest
-    .map((entry) => `${entry.window} ${Math.round(entry.usedPercent)}%`)
-    .join(SEPARATOR);
-};
-
-/**
- * The monthly window carries the whole allowance, so it is the number a dispatch cares about;
- * a 200 with no recognisable window is reported as no data, never as 0%.
- */
-export const probeOpenCodeQuota = async (
-  options: QuotaProbeOptions = {},
-): Promise<OpenCodeQuota | null> => {
-  // Env first (a dispatcher may inject it), then Hermes' own .env, which is where `hermes auth` writes it.
-  const key =
-    options.openCodeKey ||
-    process.env.OPENCODE_GO_API_KEY ||
-    process.env.OPENCODE_API_KEY ||
-    readHermesEnv("OPENCODE_GO_API_KEY") ||
-    "";
-  if (!key) return null;
-  const base = (options.openCodeUrl ?? OPENCODE_DEFAULT_URL).replace(/\/+$/, "");
-  try {
-    const response = await fetch(`${base}${OPENCODE_USAGE_PATH}`, {
-      headers: { Authorization: `Bearer ${key}`, "User-Agent": "hermes-worker/1.0" },
-      signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-    });
-    if (!response.ok) return null;
-    return parseOpenCodeUsage(await response.json());
   } catch {
     return null;
   }

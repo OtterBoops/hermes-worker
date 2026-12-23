@@ -14,7 +14,7 @@ import {
   scanPromptForSecrets,
   validateModifiedFiles,
 } from "./guardrails.js";
-import { hermesCommand, hermesExe, stateDbPath } from "./hermes-paths.js";
+import { hermesCommand, hermesExe, readHermesConfigProvider, stateDbPath } from "./hermes-paths.js";
 import {
   collectNewPendingWrites,
   snapshotPendingIds,
@@ -26,6 +26,7 @@ import {
   type ResolvedProject,
 } from "./project-binding.js";
 import { interruptHermesSession, runBridge, type SubagentActivity, type InterruptSessionResult } from "./python-bridge.js";
+import { getQuotaProvider, type QuotaGateContext } from "./quota-probe.js";
 import { createStreamFormatter, createSubagentFormatter, openRunLog, type RunLog } from "./run-log.js";
 import {
   RUN_ID_PATTERN,
@@ -49,6 +50,8 @@ export interface DispatchOptions {
   conversationId?: string;
   project?: string;
   sessionName?: string;
+  /** Provider override for a new session; defaults to Hermes' config.yaml `model.provider` or opencode-go. */
+  provider?: string;
   model?: string;
   reasoning?: string;
   skills?: string[];
@@ -68,11 +71,18 @@ export interface DispatchOptions {
   verifyCommand?: string;
   /** Turn budget for the verify loop, clamped to 1..10. Ignored without verifyCommand. */
   maxTurns?: number;
+  /** Opt in to running the active provider's pre-flight quota gate (default false; or HERMES_QUOTA_GATE=1). */
+  enforceQuotaGate?: boolean;
+  /** Bypass the active provider's pre-flight quota gate even when HERMES_QUOTA_GATE is enabled. */
+  ignoreQuotaPace?: boolean;
   /** Compaction probe, replaced in tests so rotation is driven without a live session store. */
   sessionProbe?: (sessionId: string, repoRoot: string) => Promise<SessionAfterRun>;
+  /** Provider quota probe, replaced in tests so gating runs without hitting the network. */
+  quotaProbe?: (options?: QuotaGateContext) => Promise<unknown>;
 }
 
-/** Pinned so a dispatch is reproducible regardless of what Hermes' config was last set to. */
+/** Pinned so a dispatch is reproducible when Hermes' config.yaml does not set model.provider. */
+export const DEFAULT_PROVIDER = "opencode-go";
 export const DEFAULT_MODEL = "deepseek-v4.1-flash";
 export const DEFAULT_REASONING = "high";
 export const DEFAULT_TIMEOUT_SECONDS = 900;
@@ -435,6 +445,7 @@ export interface ChatArgsOptions {
   /** The checkout Hermes works in: `--in` places the session, so it only travels on create. */
   repoRoot: string;
   sessionName: string;
+  provider?: string;
   model?: string;
   reasoning?: string;
   skills?: string[];
@@ -477,7 +488,7 @@ export const buildChatArgs = (options: ChatArgsOptions): string[] => {
     "--create-if-missing",
     ...surface,
     "--provider",
-    "opencode-go",
+    options.provider?.trim() || readHermesConfigProvider() || DEFAULT_PROVIDER,
     "--model",
     options.model || DEFAULT_MODEL,
     "--reasoning",
@@ -1860,10 +1871,51 @@ export const clampedReasoningWarning = (
   );
 };
 
+const resolveQuotaGateEnabled = (options: {
+  enforceQuotaGate?: boolean;
+  ignoreQuotaPace?: boolean;
+}): boolean => {
+  if (options.ignoreQuotaPace === true) return false;
+  if (options.enforceQuotaGate !== undefined) return options.enforceQuotaGate;
+  const raw = process.env.HERMES_QUOTA_GATE?.trim().toLowerCase() ?? "";
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+};
+
+const enforceProviderQuotaGate = async (
+  provider: string,
+  options: {
+    model?: string;
+    quotaProbe?: (context?: QuotaGateContext) => Promise<unknown>;
+  },
+): Promise<void> => {
+  const gate = getQuotaProvider(provider);
+  if (!gate) return;
+  const verdict = await gate.checkGate({
+    model: options.model,
+    quotaProbe: options.quotaProbe,
+    timeoutMs: 2_000,
+  });
+  if (verdict && !verdict.allowed) {
+    throw new Error(
+      verdict.reason ??
+        `Refused to dispatch: quota gate blocked provider '${provider}'. Override with ignoreQuotaPace: true.`,
+    );
+  }
+};
+
 export const dispatchHermesTask = async (options: DispatchOptions): Promise<DispatchOutcome> => {
   const scan = scanPromptForSecrets(options.prompt);
   if (!scan.safe) {
     throw new Error(`Refused to dispatch: ${scan.reason}. Remove the credential and retry.`);
+  }
+
+  const quotaGateEnabled = resolveQuotaGateEnabled(options);
+  const configuredProvider = options.provider?.trim() || readHermesConfigProvider() || DEFAULT_PROVIDER;
+  const mayResumeSession = Boolean(
+    options.resumeSessionId?.trim() || (options.conversationId?.trim() && options.newSession !== true),
+  );
+  if (quotaGateEnabled && !mayResumeSession) {
+    await enforceProviderQuotaGate(configuredProvider, options);
   }
 
   const project = await resolveAntigravityProject({
@@ -1899,6 +1951,26 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
   const sessionProbe = options.sessionProbe ?? readSessionAfterRun;
   const runHandle = `agy-${runId}`;
 
+  // Turn 2+ of one conversation continues the session the last turn left behind, and the delta
+  // prompt is built from the tree that turn ended on.
+  const remembered =
+    conversationId && options.newSession !== true
+      ? await readConversationSession(conversationId, repoRoot)
+      : null;
+  const resumeTarget = options.resumeSessionId?.trim() || remembered?.sessionId || null;
+
+  if (quotaGateEnabled && mayResumeSession) {
+    const resumedInfo = resumeTarget
+      ? await sessionProbe(resumeTarget, repoRoot).catch(() => null)
+      : null;
+    const effectiveProvider = resumedInfo?.provider?.trim() || configuredProvider;
+    const effectiveModel = options.model ?? resumedInfo?.model ?? undefined;
+    await enforceProviderQuotaGate(effectiveProvider, {
+      model: effectiveModel,
+      quotaProbe: options.quotaProbe,
+    });
+  }
+
   // Hooks are executable code inside the review boundary: a hook left behind by the worker would
   // run on the caller's next git call. The sandbox travels in the child's environment and diffing
   // the real hooks dir afterwards catches anything a hook wrote despite it.
@@ -1926,13 +1998,6 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
     new Set([...posixPaths(baseline.skipped), ...statusPaths(statusBefore)]),
   );
 
-  // Turn 2+ of one conversation continues the session the last turn left behind, and the delta
-  // prompt is built from the tree that turn ended on.
-  const remembered =
-    conversationId && options.newSession !== true
-      ? await readConversationSession(conversationId, repoRoot)
-      : null;
-  const resumeTarget = options.resumeSessionId?.trim() || remembered?.sessionId || null;
   const initialTreeSha = remembered?.initialTreeSha ?? baselineTreeSha;
   const previousAfterTreeSha = remembered?.lastAfterTreeSha ?? null;
 
@@ -2071,6 +2136,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
           repoRoot,
           // A create must never resolve to an existing session by title; a resume ignores the name.
           sessionName: sessionId ? turnSessionName : uniqueSessionTitle(turnSessionName, runId),
+          provider: configuredProvider,
           model: options.model,
           reasoning: options.reasoning,
           skills: options.skills,
