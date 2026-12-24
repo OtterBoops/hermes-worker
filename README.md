@@ -34,9 +34,10 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
    (blocked secret paths are skipped), so `git diff <baselineTreeSha>` reports strictly what Hermes
    changed and never re-reports the caller's in-progress edits.
 4. `hermes chat --query-file … --format stream-json --in <repository> -c "<title> #<runId>" --create-if-missing
-   --yolo --source gui --provider opencode-go --model deepseek-v4.1-flash --reasoning high` runs the
-   turn directly in the checkout on the shared gateway, so Desktop streams it live. Model, reasoning
-   and provider are pinned defaults; the caller can override model/reasoning per dispatch. A fresh session's
+   --yolo --source gui --provider <provider> --model deepseek-v4.1-flash --reasoning high` runs the
+   turn directly in the checkout on the shared gateway, so Desktop streams it live. `provider` defaults
+   to Hermes `config.yaml` `model.provider` (falling back to `opencode-go`), and `model`/`reasoning`
+   default to `deepseek-v4.1-flash`/`high`; the caller can override all three per new session. A fresh session's
    title carries the run id, because `-c <title> --create-if-missing` resolves an existing session with
    the same title first: without the suffix a reused name (or `newSession: true`) would attach to an
    older session instead of starting a new one. A requested reasoning level the provider clamps (e.g.
@@ -65,7 +66,7 @@ hide the session from Desktop pickers.
 ## Watching a run
 
 Every dispatch appends a human-readable tail to `<RUN_STATE_DIR>/<runId>.log` as Hermes emits
-events — `[Hermes:Start]`, `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, `[Hermes:Step]`,
+events: `[Hermes:Start]`, `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, `[Hermes:Step]`,
 `[Hermes:Stderr]` and `[Hermes:Warn]`. A read or search result is dropped because its
 `[Hermes:Tool]` line already names what was read; a terminal call emits one `[Hermes:Exec]` line
 rather than both a Tool and an Exec line. Hermes' `tool_call_id` and name-only result events are
@@ -105,11 +106,12 @@ reads the Go usage endpoint, falling back to the key statuses in `$HERMES_HOME/a
 (`ANTIGRAVITY_ENDPOINT_URL`/`ANTIGRAVITY_CSRF_TOKEN`, else the daemon's `hub_*.json` descriptor,
 else process discovery). Either row is omitted when the probe finds nothing.
 
-The sentinel is emitted on every path — success, failure, timeout and crash — so a caller can tail
+The sentinel is emitted on every path (success, failure, timeout, and crash) so a caller can tail
 the command instead of guessing a timeout. `<<<HERMES_DISPATCH_FAILED:<runId>>>` replaces the
-`COMPLETE` form when the run did not succeed. Both the log and the state file are pruned when the
-wait CLI finishes, except a cancelled run's record: it is kept so a retry of `cancel` can still
-interrupt the Gateway and revert the checkout.
+`COMPLETE` form when the run did not succeed. The wait CLI prunes both the log and the state file
+when a run finishes with no kept changes, and retains the state record when `changesKept` is true
+(so `hermes_worktree_action action=discard` can revert it) or when the run was cancelled (so a
+retry of `cancel` can still interrupt the Gateway and revert the checkout).
 
 ## Quota providers & gates
 
@@ -144,7 +146,7 @@ Add to `.gemini/config/mcp_config.json`:
   "mcpServers": {
     "hermes-worker": {
       "command": "node",
-      "args": ["D:\\Code\\OtterBoops\\hermes-worker\\dist\\index.js"]
+      "args": ["/path/to/hermes-worker/dist/index.js"]
     }
   }
 }
@@ -154,5 +156,5 @@ Add to `.gemini/config/mcp_config.json`:
 that the worktree guard refuses an unknown run handle:
 
 ```bash
-node scripts/mcp-probe.mjs D:/Code/OtterBoops/hermes-worker/dist/index.js D:/Code/OtterBoops/hermes-worker
+node scripts/mcp-probe.mjs /path/to/hermes-worker/dist/index.js /path/to/target-repo
 ```

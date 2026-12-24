@@ -2,9 +2,9 @@
 
 ## 1. Objective & Scope
 
-Build a standalone TypeScript Model Context Protocol (MCP) server targeting **Node 26** (ES2024, native `node:sqlite`, `node:test`) that lets **Antigravity** (the Brain & Review Gatekeeper) dispatch code implementation, refactoring, test-generation, and codebase-auditing tasks to **Hermes Agent** (`deepseek-v4.1-flash` via `opencode-go`), with:
+Build a standalone TypeScript Model Context Protocol (MCP) server targeting **Node 26** (ES2024, native `node:sqlite`, `node:test`) that lets **Antigravity** (the Brain & Review Gatekeeper) dispatch code implementation, refactoring, test-generation, and codebase-auditing tasks to **Hermes Agent** (`deepseek-v4.1-flash` on Hermes' configured `model.provider`, falling back to `opencode-go`, with per-session `provider`/`model`/`reasoning` overrides), with:
 
-1. **Strict Security Guardrails**: Zero access to `.env*`, credentials, keys, or remote homelab infrastructure (`hl`, `ottbox`, Arcane, Cloudflare). Local workstation Docker (`docker run`, `docker compose` for local tests) is permitted. Prompts are scanned for secrets before git is touched, and blocked paths are excluded from snapshots and refused if modified.
+1. **Strict Security Guardrails**: Zero access to `.env*`, credentials, keys, or remote infrastructure (SSH hosts, container orchestrators, DNS/WAF control planes). Local workstation Docker (`docker run`, `docker compose` for local tests) is permitted. Prompts are scanned for secrets before git is touched, and blocked paths (including in-repo symlinks pointing to blocked files) are excluded from snapshots and refused if modified.
 2. **1:1 Project Auto-Binding**: Automatic resolution between Antigravity projects (`~/.gemini/config/projects/*.json` plus `conversation_summaries.db`) and Hermes projects (`<HERMES_HOME>/projects.db`), with auto-provisioning through `hermes project create` when a project is missing.
 3. **Snapshot-Based Runs in the Caller's Checkout**: Dispatches run directly in the repository checkout Antigravity has open, using `--in <repoRoot>` and the shared Hermes Gateway. The review boundary is a pair of git tree objects captured before and after the run through a throwaway index, so the caller's `.git/index` is untouched and no worktree or branch is created. `discard` and `cancel` revert only the run's own change set.
 4. **Canonical `write_approval` & Staged Batch Salvage Engine**: Full integration with `<HERMES_HOME>/pending/{memory,skills}/*.json` (`list`, `preview`, `diagnose`, `salvage`, `approve`, `reject`) through Hermes' bundled Python runtime and `MemoryStore`.
@@ -48,7 +48,7 @@ Paths are resolved at runtime in `src/hermes-paths.ts`; no host-specific absolut
    - The gateway only admits its own surface labels (`cli`, `tui`, `gui`, `acp`, `tool`, `oneshot`). `--source antigravity` is refused; `hermes-worker` passes `--source gui` (`gui` maps to the `desktop` platform so dispatches appear under the Desktop umbrella). `--source tool` is avoided because it hides sessions from Desktop.
    - Create-mode arguments from `buildChatArgs`:
      ```text
-     [--usage-file <path>] chat --query-file <tempPromptFile> --format stream-json --in <repoRoot> -c "<sessionName> #<runId>" --create-if-missing --yolo --source gui --provider opencode-go --model <model> --reasoning <reasoning> [--skills <list>]
+     [--usage-file <path>] chat --query-file <tempPromptFile> --format stream-json --in <repoRoot> -c "<sessionName> #<runId>" --create-if-missing --yolo --source gui --provider <provider> --model <model> --reasoning <reasoning> [--skills <list>]
      ```
      Resume-mode arguments use `--resume <sessionId>` and omit `--in`, model, provider, reasoning, and skills because a resumed session already owns them.
    - `--run-budget` is not passed: the gateway CLI rejects it. The `execHermes` process timeout is the budget a dispatch gets.
@@ -61,15 +61,15 @@ Paths are resolved at runtime in `src/hermes-paths.ts`; no host-specific absolut
 ## 4. Package Structure & File Specifications
 
 ```text
-D:\Code\OtterBoops\hermes-worker\
+hermes-worker/
 ├── package.json
 ├── pnpm-lock.yaml
 ├── tsconfig.json
 ├── PLAN.md
 ├── README.md
-├── scripts\
+├── scripts/
 │   └── mcp-probe.mjs
-├── src\
+├── src/
 │   ├── cross-spawn.d.ts
 │   ├── exec.ts
 │   ├── guardrails.ts
@@ -80,14 +80,25 @@ D:\Code\OtterBoops\hermes-worker\
 │   ├── project-binding.ts
 │   ├── python-bridge.ts
 │   ├── quota-probe.ts
+│   ├── quota-providers/
+│   │   ├── index.ts
+│   │   ├── opencode-go.ts
+│   │   ├── openrouter.ts
+│   │   └── types.ts
 │   ├── run-log.ts
 │   ├── run-registry.ts
 │   └── wait.ts
-└── tests\
+└── tests/
     ├── bridge-home.ts
     ├── exec.test.ts
+    ├── git-fixture.ts
     ├── guardrails.test.ts
-    ├── hermes-cli.test.ts
+    ├── hermes-cli-dispatch.test.ts
+    ├── hermes-cli-fixture.ts
+    ├── hermes-cli-lifecycle.test.ts
+    ├── hermes-cli-sessions.test.ts
+    ├── hermes-cli-snapshots.test.ts
+    ├── hermes-cli-turns.test.ts
     ├── hermes-paths.test.ts
     ├── log-tail.test.ts
     ├── memory-manager.test.ts
@@ -159,10 +170,10 @@ D:\Code\OtterBoops\hermes-worker\
 Exports:
 1. `BLOCKED_PATH_PATTERNS: RegExp[]` and `BLOCKED_DIRECTORY_SEGMENTS: RegExp[]`
    - Block secret stores and executable repository machinery: `.env` files (`.env.example` and `.env.template` are exempt), `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.kdbx`, `id_rsa`/`id_ed25519`/`id_ecdsa`, `.ssh`, `.gemini`, `.aws`, `.docker`, `.kube`, `.gnupg`, `.git`, `.netrc`, `.npmrc`, `.pgpass`, `.git-credentials`, `.htpasswd`, `mcp_config.json`, `credentials.json`, and cloud state/credential variants.
-2. `normalizeGuardrailPath(posix: string): string`
-   - On Windows, strips trailing spaces and dots from path segments so a Win32-resolved secret alias cannot bypass the patterns.
+2. `normalizeGuardrailPath(posix: string): string`, `hasAlternateDataStream(relative: string): boolean`, and `isBlockedRelativePath(relative: string): boolean`
+   - On Windows, strips trailing spaces and dots from path segments and flags NTFS alternate data streams so a Win32-resolved secret alias cannot bypass the patterns.
 3. `validateModifiedFiles(files: string[], repoRoot: string): { valid: boolean; violations: string[] }`
-   - Normalizes paths, rejects `..` escapes, NTFS alternate data streams, blocked directories, and symlink/junction escapes outside `repoRoot`.
+   - Normalizes paths, rejects `..` escapes, NTFS alternate data streams, blocked directories, symlink/junction escapes outside `repoRoot`, and in-repo symlinks resolving to blocked files.
    - Returns `{ valid: false, violations }` when any path violates the rules.
 4. `scanPromptForSecrets(prompt: string): { safe: boolean; reason?: string }`
    - Rejects prompts containing private key blocks, GitHub/GitLab/npm tokens, OpenRouter/Anthropic/OpenAI keys, AWS access key IDs, Google API keys, Slack tokens, Stripe live keys, and HuggingFace tokens.
@@ -216,7 +227,7 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
 2. **Project Binding**: `resolveAntigravityProject` resolves the repository root and Hermes project.
 3. **Baseline Snapshot**: `captureWorkingTreeSnapshot(repoRoot)` writes a tree object through a throwaway index, excluding blocked secret paths from the tree while leaving them on disk.
 4. **Turn Loop**:
-   - `buildChatArgs` spawns `hermes chat` in the checkout (`--in <repoRoot>`) with `--query-file`, `--format stream-json`, `--source gui`, `--provider opencode-go`, and pinned `deepseek-v4.1-flash`/`high` defaults unless overridden.
+   - `buildChatArgs` spawns `hermes chat` in the checkout (`--in <repoRoot>`) with `--query-file`, `--format stream-json`, `--source gui`, and defaults to `config.yaml` `model.provider` (falling back to `opencode-go`) + `deepseek-v4.1-flash`/`high` unless overridden.
    - Streams JSON events to the run log and collects tool calls, result text, tokens, usage ledger, and session id.
    - Resumes the conversation's session across dispatches; `resumeSessionId`, `newSession`, and `maxCompacts` control session continuation and rotation. A rotated session receives a handoff prompt with the compaction summary and modified files.
    - Multi-turn verify loop: when `verifyCommand` is configured, `runVerifyCommand` runs in the checkout after each turn. A verification timeout is terminal; a non-zero verification feeds its output back as the next turn's task up to `maxTurns` (default 3, clamped 1..10). The dispatch verdict is computed after the loop from the last verification's exit status.
@@ -244,7 +255,7 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
 - **`src/run-log.ts`**: Formats stream-json events into `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, and `[Hermes:Step]` log lines and writes the per-run log.
 - **`src/run-registry.ts`**: Atomic run-state and conversation-session storage under `RUN_STATE_DIR`, PID liveness checks, abandoned-run detection, stale-run pruning, and sentinel formatting.
 - **`src/wait.ts`**: Wait CLI that tails a run log, polls the run record, emits telemetry and the final sentinel, clears finished state, and reports abandoned or missing runs.
-- **`src/quota-probe.ts`**: Token-free probes for the `opencode` usage/quota row and Antigravity quota summary used by the wait telemetry table.
+- **`src/quota-probe.ts` & `src/quota-providers/`**: Token-free probes and opt-in pre-flight quota gates (`opencode-go`, `openrouter`) plus Antigravity quota summary used by the wait telemetry table.
 - **`src/hermes-paths.ts`**: Platform-aware resolution of `HERMES_HOME`, Hermes binaries, databases, pending directories, Antigravity metadata, and the Python interpreter.
 
 ---
@@ -266,7 +277,7 @@ Use Node's native test runner (`node:test` and `node:assert/strict`). Ensure all
 
 1. **`tests/guardrails.test.ts`**: blocked path patterns, path escape/symlink checks, prompt secret scanning, and boundary injection.
 2. **`tests/project-binding.test.ts`**: URI normalization and Antigravity-to-Hermes project resolution.
-3. **`tests/hermes-cli.test.ts`**: snapshot capture/diff/restore, dispatch lifecycle, verify command handling, session continuation, cancellation, and worktree handle validation.
+3. **`tests/hermes-cli-{snapshots,dispatch,turns,lifecycle,sessions}.test.ts`** (with shared `tests/git-fixture.ts` and `tests/hermes-cli-fixture.ts`): snapshot capture/diff/restore, dispatch lifecycle, verify command handling, session continuation, cancellation, and worktree handle validation.
 4. **`tests/wait-telemetry.test.ts`**: wait CLI telemetry rendering, sentinels, exit codes, timeout/missing/abandoned records, and live log tailing.
 5. **`tests/memory-manager.test.ts`**, **`tests/python-bridge.test.ts`**: `MemoryStore` inspection, pending-write diagnosis/salvage, and bridge records.
 6. **`tests/exec.test.ts`**, **`tests/hermes-paths.test.ts`**, **`tests/log-tail.test.ts`**, **`tests/run-log.test.ts`**, **`tests/run-registry.test.ts`**, **`tests/quota-probe.test.ts`**: supporting module behavior.
