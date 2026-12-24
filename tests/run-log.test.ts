@@ -246,3 +246,52 @@ test("shortSubagentId keeps the tail of a session id", () => {
   assert.equal(shortSubagentId("20260101_120000_abcdef"), "abcdef");
   assert.equal(shortSubagentId("local-0123456789abcdef"), "abcdef");
 });
+
+test("formatStreamLine renders a tool_result payload carried as an object or a bare field", () => {
+  const output = formatStreamLine(
+    JSON.stringify({ type: "tool_result", tool_use_id: "call-9", output: "Tests: 12 passed" }),
+  );
+  assert.deepEqual(output, ["[Hermes:Result] call-9 -> Tests: 12 passed"]);
+
+  const nested = formatStreamLine(
+    JSON.stringify({
+      type: "tool_result",
+      tool_use_id: "call-10",
+      content: { stdout: "built in 1.2s", stderr: "" },
+    }),
+  );
+  assert.deepEqual(nested, ["[Hermes:Result] call-10 -> built in 1.2s"]);
+
+  const resultField = formatStreamLine(
+    JSON.stringify({ type: "tool_result", tool_use_id: "call-11", result: { result: "ok" } }),
+  );
+  assert.deepEqual(resultField, ["[Hermes:Result] call-11 -> ok"]);
+
+  const stderrOnly = formatStreamLine(
+    JSON.stringify({ type: "tool_result", tool_use_id: "call-12", content: { stderr: "ENOENT" } }),
+  );
+  assert.deepEqual(stderrOnly, ["[Hermes:Result] call-12 -> ENOENT"]);
+
+  // An object with no recognised text field stays silent rather than printing [object Object].
+  const opaque = formatStreamLine(
+    JSON.stringify({ type: "tool_result", tool_use_id: "call-13", content: { exit_code: 0 } }),
+  );
+  assert.deepEqual(opaque, ["[Hermes:Result] call-13"]);
+
+  // An empty content array must not shadow a populated `output` next to it.
+  const shadowed = formatStreamLine(
+    JSON.stringify({ type: "tool_result", tool_use_id: "call-14", content: [], output: "fell through" }),
+  );
+  assert.deepEqual(shadowed, ["[Hermes:Result] call-14 -> fell through"]);
+
+  const clipped = formatStreamLine(
+    JSON.stringify({
+      type: "tool_result",
+      tool_use_id: "call-7",
+      content: [{ type: "text", text: "x".repeat(400) }],
+    }),
+  );
+  assert.equal(clipped.length, 1);
+  assert.match(clipped[0], /^\[Hermes:Result\] call-7 -> x+/);
+  assert.ok(clipped[0].length <= "[Hermes:Result] call-7 -> ".length + 120, "output is clipped to 120");
+});

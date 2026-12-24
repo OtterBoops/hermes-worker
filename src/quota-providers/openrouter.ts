@@ -17,15 +17,10 @@ export interface OpenRouterFreeDailyRequests {
 export interface OpenRouterKeyInfo {
   /** True when the account has never purchased credits (lower daily free-model cap). */
   isFreeTier: boolean;
-  /** Total USD spent on this key. */
   usage: number;
-  /** Optional per-key USD spending cap, or null if uncapped. */
   limit: number | null;
-  /** Remaining USD on the per-key cap, or null if uncapped. */
   limitRemaining: number | null;
-  /** Reset interval reported for the effective budget (e.g. "daily", "monthly"), if any. */
   resetInterval: string | null;
-  /** ISO timestamp when the effective budget resets, if any. */
   resetsAt: string | null;
   /** Exact daily free-model request counter from GET /api/v1/key, if present. */
   freeDailyRequests: OpenRouterFreeDailyRequests | null;

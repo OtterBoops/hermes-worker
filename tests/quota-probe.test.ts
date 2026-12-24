@@ -547,7 +547,6 @@ test("probeOpenCodeQuota reports no data rather than zeroes for a bad key or an 
   const unknown = await serveOnce(t, { something: "else" });
   assert.equal(await probeOpenCodeQuota({ openCodeUrl: unknown, openCodeKey: "oc_sk_test" }), null);
 
-  // No key at all must not reach the network.
   assert.equal(await probeOpenCodeQuota({ openCodeUrl: unauthorised, openCodeKey: "" }), null);
 });
 
@@ -629,7 +628,6 @@ test("evaluateMonthlyPace blocks above cap and ignores day-1 spikes or missing w
   const dayMs = 24 * 60 * 60 * 1000;
   const nowMs = Date.parse("2026-12-23T14:00:00.000Z");
 
-  // 51% used with 21 days remaining (9 elapsed out of 30) -> 170% projected pace.
   const hot: OpenCodeQuota = {
     windows: [{ window: "monthly", usedPercent: 51, resetsAt: new Date(nowMs + 21 * dayMs).toISOString() }],
   };
@@ -639,7 +637,6 @@ test("evaluateMonthlyPace blocks above cap and ignores day-1 spikes or missing w
   assert.equal(blocked.maxPacePct, DEFAULT_MAX_MONTHLY_PACE_PCT);
   assert.equal(Math.round(blocked.projectedPercent), 170);
 
-  // 30% used with 21 days remaining -> 100% pace, allowed under the 110% default.
   const steady: OpenCodeQuota = {
     windows: [{ window: "monthly", usedPercent: 30, resetsAt: new Date(nowMs + 21 * dayMs).toISOString() }],
   };
@@ -648,13 +645,11 @@ test("evaluateMonthlyPace blocks above cap and ignores day-1 spikes or missing w
   assert.equal(allowed.allowed, true);
   assert.equal(Math.round(allowed.projectedPercent), 100);
 
-  // Inside the first 24h of a cycle, linear extrapolation is skipped.
   const dayOne: OpenCodeQuota = {
     windows: [{ window: "monthly", usedPercent: 5, resetsAt: new Date(nowMs + 29.5 * dayMs).toISOString() }],
   };
   assert.equal(evaluateMonthlyPace(dayOne, { nowMs }), null);
 
-  // Missing monthly window or bad reset timestamp fails open (null).
   assert.equal(evaluateMonthlyPace(null, { nowMs }), null);
   assert.equal(
     evaluateMonthlyPace({ windows: [{ window: "weekly", usedPercent: 95, resetsAt: new Date(nowMs + 2 * dayMs).toISOString() }] }, { nowMs }),

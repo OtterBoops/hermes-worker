@@ -12,36 +12,28 @@ import {
   type PendingWritesResult,
   type SalvageOutcome,
 } from "../src/memory-manager.js";
-import { hermesHome, resolveHermesPython } from "../src/hermes-paths.js";
+import { resolveHermesPython } from "../src/hermes-paths.js";
 
 const DELIMITER = "\n§\n";
 
 const ALPHA = "Alpha topic: the widget lives in src/widget.ts and is covered by tests.";
-const BETA = "Beta topic: deployment uses a self-hosted runner named ottbox.";
+const BETA = "Beta topic: deployment uses a self-hosted runner named runner-host.";
 const GAMMA = "Gamma topic: theme tokens are registered on html.";
 
-/** Run first: the interpreter probe resolves against the real install before HERMES_HOME moves. */
-test("inspectMemory reports the live stores and the pending queue", async () => {
+test("inspectMemory reports the configured stores and the pending queue", async (t) => {
+  await makeSandbox(t, { limits: { memory: 4000, user: 2000 } });
   const inspected = await inspectMemory();
 
   assert.ok(inspected.memory.path.toLowerCase().endsWith("memory.md"));
   assert.ok(inspected.user.path.toLowerCase().endsWith("user.md"));
-  assert.ok(inspected.memory.entries > 0, "MEMORY.md should have entries");
+  assert.equal(inspected.memory.entries, 3);
   assert.ok(inspected.memory.char_count > 0);
   assert.ok(inspected.memory.char_count <= inspected.memory.char_limit);
-  assert.ok(Number.isInteger(inspected.pending.memory) && inspected.pending.memory >= 0);
-  assert.ok(Number.isInteger(inspected.pending.skills) && inspected.pending.skills >= 0);
+  assert.equal(inspected.memory.char_limit, 4000);
+  assert.equal(inspected.user.char_limit, 2000);
+  assert.equal(inspected.pending.memory, 0);
+  assert.equal(inspected.pending.skills, 0);
   assert.equal(typeof inspected.write_approval.memory, "boolean");
-
-  // The limits come from config.yaml, not from MemoryStore's 2200/1375 defaults.
-  const configPath = path.join(hermesHome(), "config.yaml");
-  if (fs.existsSync(configPath)) {
-    const config = fs.readFileSync(configPath, "utf8");
-    const configured = /^\s*memory_char_limit:\s*(\d+)/m.exec(config);
-    if (configured) assert.equal(inspected.memory.char_limit, Number(configured[1]));
-    const userLimit = /^\s*user_char_limit:\s*(\d+)/m.exec(config);
-    if (userLimit) assert.equal(inspected.user.char_limit, Number(userLimit[1]));
-  }
 });
 
 interface Sandbox {
@@ -240,7 +232,7 @@ test("salvage strips redundant ops, re-pins the rest and prunes empty records", 
 
 test("salvage keeps a record whose only conflicts sit beside a redundant op", async (t) => {
   const sandbox = await makeSandbox(t);
-  sandbox.write("mix00001", {
+  sandbox.write("a1c00001", {
     action: "batch",
     target: "memory",
     operations: [
@@ -257,7 +249,7 @@ test("salvage keeps a record whose only conflicts sit beside a redundant op", as
     ],
   });
 
-  const salvage = (await managePendingWrites({ action: "salvage", id: "mix00001" })) as {
+  const salvage = (await managePendingWrites({ action: "salvage", id: "a1c00001" })) as {
     outcomes: SalvageOutcome[];
   };
   const outcome = salvage.outcomes[0];
@@ -265,7 +257,7 @@ test("salvage keeps a record whose only conflicts sit beside a redundant op", as
   assert.equal(outcome.dropped, 1);
   assert.equal(outcome.unresolvable_ops.length, 1, "the conflicting op is still reported");
   assert.equal(
-    fs.existsSync(path.join(sandbox.home, "pending", "memory", "mix00001.json")),
+    fs.existsSync(path.join(sandbox.home, "pending", "memory", "a1c00001.json")),
     true,
     "the record stays in the queue for review",
   );
@@ -285,7 +277,7 @@ test("one malformed record does not abort a salvage run", async (t) => {
       },
     ],
   });
-  sandbox.write("zzz99999", {
+  sandbox.write("f0f99999", {
     action: "batch",
     target: "memory",
     operations: [{ action: "add", content: 42 }],
@@ -296,12 +288,12 @@ test("one malformed record does not abort a salvage run", async (t) => {
   };
   const outcomes = new Map(salvage.outcomes.map((outcome) => [outcome.id, outcome]));
   assert.equal(outcomes.get("aaa99999")?.outcome, "rewritten", "the good record is still salvaged");
-  const broken = outcomes.get("zzz99999");
+  const broken = outcomes.get("f0f99999");
   assert.ok(broken, "the malformed record still gets an outcome");
   assert.equal(broken?.outcome, "unchanged");
   assert.match(broken?.message ?? "", /unreadable pending record/);
   assert.equal(
-    fs.existsSync(path.join(sandbox.home, "pending", "memory", "zzz99999.json")),
+    fs.existsSync(path.join(sandbox.home, "pending", "memory", "f0f99999.json")),
     true,
     "the malformed record is left in the queue",
   );
@@ -444,7 +436,7 @@ test("pending ids that are not bare tokens are rejected before anything spawns",
 
 test("legacy shapes classify without inventing conflicts", async (t) => {
   const sandbox = await makeSandbox(t);
-  sandbox.write("leg66666", {
+  sandbox.write("1e666666", {
     action: "batch",
     target: "memory",
     operations: [
@@ -470,7 +462,7 @@ test("legacy shapes classify without inventing conflicts", async (t) => {
     action: "diagnose",
     subsystem: "memory",
   })) as Extract<PendingWritesResult, { action: "diagnose" }> & Diagnosis;
-  const record = diagnosis.records.find((entry) => entry.id === "leg66666");
+  const record = diagnosis.records.find((entry) => entry.id === "1e666666");
   assert.ok(record);
   assert.deepEqual(
     record.ops.map((op) => op.status),
@@ -584,11 +576,11 @@ test("a corrupt pending record neither stalls collection nor appears in results"
 test("a record that is mid-write is retried and collected once it parses", async (t) => {
   const sandbox = await makeSandbox(t);
   const before = snapshotPendingIds();
-  sandbox.writeRaw("mid88888", '{"id":"mid88888","subsystem":"memory","payload":{"action":"add","content":"Incompl');
+  sandbox.writeRaw("a1d88888", '{"id":"a1d88888","subsystem":"memory","payload":{"action":"add","content":"Incompl');
 
   const staging = new Promise<void>((resolve) => {
     setTimeout(() => {
-      sandbox.write("mid88888", { action: "add", target: "memory", content: "Complete record." });
+      sandbox.write("a1d88888", { action: "add", target: "memory", content: "Complete record." });
       resolve();
     }, 250);
   });
@@ -596,14 +588,14 @@ test("a record that is mid-write is retried and collected once it parses", async
   const created = await collectNewPendingWrites(before, 1_000);
   await staging;
 
-  assert.deepEqual(created.map((record) => record.id), ["mid88888"]);
+  assert.deepEqual(created.map((record) => record.id), ["a1d88888"]);
   assert.equal(created[0].ops?.[0].content, "Complete record.");
 });
 
 test("a legacy new_text record is collected with its real content", async (t) => {
   const sandbox = await makeSandbox(t);
   const before = snapshotPendingIds();
-  sandbox.write("leg77777", {
+  sandbox.write("1e677777", {
     action: "batch",
     target: "memory",
     operations: [
@@ -630,9 +622,9 @@ test("one malformed operation does not discard the whole staged record", async (
   const sandbox = await makeSandbox(t);
   const before = snapshotPendingIds();
   sandbox.writeRaw(
-    "mix00001",
+    "a1c00001",
     JSON.stringify({
-      id: "mix00001",
+      id: "a1c00001",
       subsystem: "memory",
       origin: "background_review",
       summary: "record with a junk operation",
@@ -670,7 +662,7 @@ test("a net-budget batch approves even though one op alone would overflow", asyn
 
 test("a destructive op without content is a CONFLICT even when it is pinned", async (t) => {
   const sandbox = await makeSandbox(t);
-  sandbox.write("noc00001", {
+  sandbox.write("00c00001", {
     action: "batch",
     target: "memory",
     operations: [
@@ -684,7 +676,7 @@ test("a destructive op without content is a CONFLICT even when it is pinned", as
     action: "diagnose",
     subsystem: "memory",
   })) as Extract<PendingWritesResult, { action: "diagnose" }> & Diagnosis;
-  const record = diagnosis.records.find((entry) => entry.id === "noc00001");
+  const record = diagnosis.records.find((entry) => entry.id === "00c00001");
   assert.ok(record);
   assert.deepEqual(record.ops.map((op) => op.status), ["CONFLICT", "CONFLICT"]);
   assert.equal(record.ops[0].detail, "patch requires content");

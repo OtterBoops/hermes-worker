@@ -11,7 +11,7 @@ import {
   validateModifiedFiles,
 } from "../src/guardrails.js";
 
-const repo = "D:\\Code\\OtterBoops\\hermes-worker";
+const repo = "D:\\Work\\app";
 
 /** A junction needs no admin on Windows; POSIX uses a plain directory symlink. */
 const linkDirectory = (target: string, link: string): boolean => {
@@ -178,17 +178,13 @@ test("the boundary encourages parallel subagents for multi-file, paired and audi
 test("injectWorkerBoundary is idempotent on an already-guarded prompt", () => {
   const prompt = "Add a /health endpoint to the worker.";
 
-  // Byte-identical on a prompt that starts with the full block.
   const guarded = injectWorkerBoundary(prompt);
   assert.equal(injectWorkerBoundary(guarded), guarded);
 
-  // A prompt that only names the block is not a guarded one: quoting the marker must not skip the
-  // contract.
   const midText = `Retry the failed job. Reuse the [WORKER OPERATIONAL BOUNDARY] block from the parent run.`;
   assert.ok(injectWorkerBoundary(midText).startsWith("[WORKER OPERATIONAL BOUNDARY]\n- "));
   assert.ok(injectWorkerBoundary(midText).endsWith(midText));
 
-  // A double injection still carries exactly one boundary block.
   const twice = injectWorkerBoundary(injectWorkerBoundary(prompt));
   assert.equal(twice.split("[WORKER OPERATIONAL BOUNDARY]").length, 2);
   assert.equal(twice.split("[TASK SPECIFICATION]").length, 2);
@@ -209,7 +205,6 @@ test("a forged or partial boundary header still receives the full contract", () 
     "a truncated header is not the generated block",
   );
 
-  // Only the exact block this function writes is passed through untouched.
   const genuine = injectWorkerBoundary("Add a /health endpoint to the worker.");
   assert.equal(injectWorkerBoundary(genuine), genuine, "pass-through must be byte-identical");
 });

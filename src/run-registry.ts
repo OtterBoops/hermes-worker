@@ -173,7 +173,7 @@ export const isPidAlive = (pid: number | null | undefined): boolean => {
 
 /**
  * A record written before liveness existed carries no pid, so an absent pid must mean live: reading
- * a missing pid as dead would drop every in-flight run out of the status listing and prune its worktree.
+ * a missing pid as dead would drop every in-flight run out of the status listing and reap its state record.
  */
 export const isRunAbandoned = (state: RunState): boolean =>
   state.status === "running" && typeof state.workerPid === "number" && !isPidAlive(state.workerPid);

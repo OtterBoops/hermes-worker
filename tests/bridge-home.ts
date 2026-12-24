@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { TestContext } from "node:test";
-import { hermesAgentRoot, hermesHome, resolveHermesPython } from "../src/hermes-paths.js";
+import { hermesAgentRoot, resolveHermesPython } from "../src/hermes-paths.js";
 
 export interface BridgeHome {
   /** The throwaway HERMES_HOME: `state.db`, `projects.db` and friends live here. */
@@ -27,7 +27,7 @@ const linkDirectory = (target: string, link: string): boolean => {
 /**
  * A HERMES_HOME whose bridge can actually run: the real agent root is linked in and the real
  * interpreter is pinned, so the databases under test are throwaway while the code reading them
- * through `runBridge` is Hermes' own. That is the point of these fixtures — the bridge is what the
+ * through `runBridge` is Hermes' own. That is the point of these fixtures: the bridge is what the
  * worker uses in production, so a test that stubs it out tests nothing.
  *
  * Restores the process environment and removes the home afterwards, dropping the link first: a
@@ -67,6 +67,3 @@ export const makeBridgeHome = async (t: TestContext): Promise<BridgeHome> => {
   if (python) process.env.HERMES_PYTHON = python;
   return { home, available };
 };
-
-/** The real Hermes home, so a test can say why a bridge fixture was skipped. */
-export const realHermesHome = (): string => hermesHome();

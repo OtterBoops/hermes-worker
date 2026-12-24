@@ -49,6 +49,23 @@ export const BLOCKED_PATH_PATTERNS: RegExp[] = [
 /** `.env` itself is secret, `.env.example` is not: the documented template is reviewable. */
 const ENV_TEMPLATES = new Set([".env.example", ".env.template"]);
 
+/**
+ * Shared relative-path blocklist rule used by both `validateModifiedFiles` and checkout snapshots/reverts.
+ * Directory segments are checked before the template exemption so `.ssh/.env.example` stays blocked.
+ */
+export const isBlockedRelativePath = (posix: string): boolean => {
+  const normalized = normalizeGuardrailPath(posix);
+  const segments = normalized.split("/").filter((segment) => segment && segment !== ".");
+  // An ignored directory is listed as the directory alone, so every segment of it is a directory.
+  const directories = normalized.endsWith("/") ? segments : segments.slice(0, -1);
+  if (BLOCKED_DIRECTORY_SEGMENTS.some((pattern) => directories.some((directory) => pattern.test(directory)))) {
+    return true;
+  }
+  const base = path.posix.basename(normalized);
+  if (ENV_TEMPLATES.has(base.toLowerCase())) return false;
+  return BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(normalized));
+};
+
 export interface ModificationVerdict {
   valid: boolean;
   violations: string[];
@@ -117,7 +134,7 @@ const danglingLinkEscapes = (link: string, realRoot: string): boolean => {
 };
 
 /**
- * A junction or symlink in any component escapes the worktree even when the string stays
+ * A junction or symlink in any component escapes the repository even when the string stays
  * contained, so the physical path is checked too. Unreadable existing paths fail closed.
  */
 const physicalEscape = (root: string, target: string, realRoot: string): boolean => {
@@ -132,7 +149,7 @@ const physicalEscape = (root: string, target: string, realRoot: string): boolean
       if (!isMissing(error)) return true;
       break;
     }
-    // A link is only an escape when what it resolves to leaves the worktree.
+    // A link is only an escape when what it resolves to leaves the repository.
     if (!isLink) continue;
     try {
       if (!isInside(realRoot, fs.realpathSync(current))) return true;
@@ -157,7 +174,7 @@ const physicalEscape = (root: string, target: string, realRoot: string): boolean
 };
 
 /**
- * Every file the worker touched must live inside the worktree and must not be a secret store.
+ * Every file the worker touched must live inside the repository and must not be a secret store.
  * A path that resolves outside `repoRoot` is a violation even when no pattern matches it.
  */
 export const validateModifiedFiles = (files: string[], repoRoot: string): ModificationVerdict => {
@@ -176,7 +193,6 @@ export const validateModifiedFiles = (files: string[], repoRoot: string): Modifi
     const absolute = path.resolve(root, file);
     const rawRelative = toPosix(path.relative(root, absolute));
     const relative = normalizeGuardrailPath(rawRelative);
-    const base = path.posix.basename(relative);
 
     if (!isInside(root, absolute) || rawRelative.startsWith("../") || path.isAbsolute(rawRelative)) {
       violations.push(file);
@@ -188,12 +204,6 @@ export const validateModifiedFiles = (files: string[], repoRoot: string): Modifi
       continue;
     }
 
-    const segments = relative.split("/").filter((segment) => segment && segment !== ".");
-    const directories = segments.slice(0, -1);
-    if (BLOCKED_DIRECTORY_SEGMENTS.some((pattern) => directories.some((dir) => pattern.test(dir)))) {
-      violations.push(file);
-      continue;
-    }
     // Physical escape is checked before the template exemption so a symlinked template cannot skip it.
     if (realRoot && physicalEscape(root, absolute, realRoot)) {
       violations.push(file);
@@ -204,25 +214,15 @@ export const validateModifiedFiles = (files: string[], repoRoot: string): Modifi
       try {
         const realTarget = fs.realpathSync(absolute);
         const realRel = normalizeGuardrailPath(toPosix(path.relative(realRoot, realTarget)));
-        if (realRel && realRel !== relative) {
-          const realSegs = realRel.split("/").filter((s) => s && s !== ".");
-          const realDirs = realSegs.slice(0, -1);
-          const realBase = path.posix.basename(realRel);
-          if (
-            BLOCKED_DIRECTORY_SEGMENTS.some((pattern) => realDirs.some((dir) => pattern.test(dir))) ||
-            (!ENV_TEMPLATES.has(realBase.toLowerCase()) &&
-              BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(realRel)))
-          ) {
-            violations.push(file);
-            continue;
-          }
+        if (realRel && realRel !== relative && isBlockedRelativePath(realRel)) {
+          violations.push(file);
+          continue;
         }
       } catch {
         // Missing target already verified by physicalEscape/danglingLinkEscapes above.
       }
     }
-    if (ENV_TEMPLATES.has(base.toLowerCase())) continue;
-    if (BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(relative))) {
+    if (isBlockedRelativePath(relative)) {
       violations.push(file);
     }
   }

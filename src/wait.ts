@@ -24,9 +24,14 @@ const PROBE_TIMEOUT_MS = 600;
 /** Hard ceiling on the quota wait: the report is the product, the pool is decoration. */
 const PROBE_BUDGET_MS = 700;
 /** The dispatcher publishes the record before it hands out waitCommand, so an absent one is a dead run. */
-const MISSING_RECORD_GRACE_MS = 3_000;
+const DEFAULT_MISSING_RECORD_GRACE_MS = 3_000;
 /** How long the tail may stay silent before the wait CLI says the run is still alive. */
 const DEFAULT_HEARTBEAT_MS = 30_000;
+
+const missingRecordGraceMs = (): number => {
+  const raw = Number(process.env.HERMES_WAIT_MISSING_GRACE_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_MISSING_RECORD_GRACE_MS;
+};
 
 const heartbeatInterval = (): number => {
   const raw = Number(process.env.HERMES_WAIT_HEARTBEAT_MS);
@@ -499,6 +504,7 @@ const main = async (): Promise<void> => {
   const tail = new LogTail(runLogPath(runId));
   const deadline = Date.now() + MAX_WAIT_MS;
   const heartbeatMs = heartbeatInterval();
+  const missingGraceMs = missingRecordGraceMs();
   const waitStartedAt = Date.now();
   let lastGrowthAt = waitStartedAt;
   let lastHeartbeatAt = waitStartedAt;
@@ -523,7 +529,7 @@ const main = async (): Promise<void> => {
     if (!state) {
       missingSince ??= Date.now();
       // A record is published before waitCommand exists, so a missing one is a dead run, not a slow one.
-      if (Date.now() - missingSince > MISSING_RECORD_GRACE_MS) {
+      if (Date.now() - missingSince > missingGraceMs) {
         tail.close();
         await emitTelemetry(buildTelemetry(runId, null));
         process.stdout.write(`${formatFailedSentinel(runId)}\n`);

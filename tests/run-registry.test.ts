@@ -1,5 +1,6 @@
 import test, { mock } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -7,9 +8,15 @@ import path from "node:path";
 import {
   CONVERSATION_LOCK_FILE,
   CONVERSATION_SESSIONS_FILE,
+  HERMES_DISPATCH_FAILED_PREFIX,
+  HERMES_DISPATCH_SENTINEL_PREFIX,
   RUN_STATE_DIR,
   clearConversationSession,
   clearRunState,
+  formatDispatchSentinel,
+  formatFailedSentinel,
+  isPidAlive,
+  isRunAbandoned,
   listActiveRuns,
   pruneStaleRuns,
   readConversationSession,
@@ -557,4 +564,92 @@ test("pruneStaleRuns keeps the conversation map, and listActiveRuns never reads 
     false,
     "the map must never be listed as an active run",
   );
+});
+
+test("pruneStaleRuns removes only run files past the age cutoff", async (t) => {
+  const stamp = `${process.pid}-${Date.now().toString(36)}`;
+  const staleId = `test-stale-${stamp}`;
+  const freshId = `test-fresh-${stamp}`;
+  const staleLog = runLogPath(staleId);
+  const freshState = runStatePath(freshId);
+  const staleTmp = `${runStatePath(staleId)}.tmp`;
+  const unrelated = path.join(RUN_STATE_DIR, `keep-${stamp}.txt`);
+  fs.mkdirSync(RUN_STATE_DIR, { recursive: true });
+  fs.writeFileSync(staleTmp, "partial", "utf8");
+  fs.writeFileSync(staleLog, "abandoned\n", "utf8");
+  fs.writeFileSync(freshState, "{}", "utf8");
+  fs.writeFileSync(unrelated, "not a run artifact", "utf8");
+  t.after(() => {
+    for (const file of [staleTmp, staleLog, freshState, unrelated]) fs.rmSync(file, { force: true });
+  });
+
+  const eightHoursAgo = new Date(Date.now() - 8 * 60 * 60 * 1000);
+  fs.utimesSync(staleTmp, eightHoursAgo, eightHoursAgo);
+  fs.utimesSync(staleLog, eightHoursAgo, eightHoursAgo);
+
+  await pruneStaleRuns(60 * 60 * 1000);
+  assert.equal(fs.existsSync(staleTmp), false, "a stale .tmp must be removed");
+  assert.equal(fs.existsSync(staleLog), false, "a stale .log must be removed");
+  assert.equal(fs.existsSync(freshState), true, "a fresh state file must survive");
+  assert.equal(fs.existsSync(unrelated), true, "a non-run suffix must never be touched");
+});
+
+test("listActiveRuns reports only running records newest first and drops abandoned ones", async (t) => {
+  const stamp = `${process.pid}-${Date.now().toString(36)}`;
+  const newer = `active-new-${stamp}`;
+  const older = `active-old-${stamp}`;
+  const finished = `active-done-${stamp}`;
+  const corrupt = `active-bad-${stamp}`;
+  const abandoned = `active-dead-${stamp}`;
+  fs.mkdirSync(RUN_STATE_DIR, { recursive: true });
+  const logNoise = runLogPath(newer);
+  t.after(async () => {
+    for (const runId of [newer, older, finished, corrupt, abandoned]) await clearRunState(runId);
+    fs.rmSync(logNoise, { force: true });
+  });
+
+  await writeRunState(runningState(older, { baselineTreeSha: "tree-old", startedAt: 1_000 }));
+  await writeRunState(runningState(newer, { baselineTreeSha: "tree-new", startedAt: 2_000 }));
+  await writeRunState({ ...runningState(finished), status: "completed", startedAt: 3_000, result: { success: true } });
+  await writeRunState(runningState(abandoned, { startedAt: 4_000, workerPid: DEAD_PID }));
+  fs.writeFileSync(runStatePath(corrupt), '{"status":"running"', "utf8");
+  fs.writeFileSync(logNoise, "[Hermes:Tool] not a state record\n", "utf8");
+
+  const listed = listActiveRuns().filter((state) => state.runId.endsWith(stamp));
+  assert.deepEqual(
+    listed.map((state) => state.runId),
+    [newer, older],
+    `only live or pid-less running records, newest first; got ${JSON.stringify(listed.map((state) => state.runId))}`,
+  );
+  assert.equal(listed[0].baselineTreeSha, "tree-new");
+});
+
+test("isPidAlive proves a live pid and rejects a dead or absent one", async () => {
+  assert.equal(isPidAlive(process.pid), true);
+  assert.equal(isPidAlive(null), false);
+  assert.equal(isPidAlive(undefined), false);
+  assert.equal(isPidAlive(0), false);
+  assert.equal(isPidAlive(-1), false);
+  assert.equal(isPidAlive(Number.NaN), false);
+  assert.equal(isPidAlive(DEAD_PID), false);
+
+  const exited = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+  const exitedPid = exited.pid;
+  await new Promise((resolve) => exited.on("exit", resolve));
+  assert.equal(isPidAlive(exitedPid), false, "an exited child's pid is not a live run");
+});
+
+test("a running record whose worker pid is dead is abandoned, and one with no pid is not", () => {
+  const base = runningState("r");
+  assert.equal(isRunAbandoned({ ...base, workerPid: DEAD_PID }), true);
+  assert.equal(isRunAbandoned(base), false, "a record written before liveness must stay live");
+  assert.equal(isRunAbandoned({ ...base, workerPid: process.pid }), false);
+  assert.equal(isRunAbandoned({ ...base, status: "completed", workerPid: DEAD_PID }), false);
+});
+
+test("sentinel helpers name the run and use the documented prefixes", () => {
+  assert.equal(HERMES_DISPATCH_SENTINEL_PREFIX, "<<<HERMES_DISPATCH_COMPLETE:");
+  assert.equal(HERMES_DISPATCH_FAILED_PREFIX, "<<<HERMES_DISPATCH_FAILED:");
+  assert.equal(formatDispatchSentinel("abc-123"), "<<<HERMES_DISPATCH_COMPLETE:abc-123>>>");
+  assert.equal(formatFailedSentinel("abc-123"), "<<<HERMES_DISPATCH_FAILED:abc-123>>>");
 });

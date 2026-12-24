@@ -288,7 +288,7 @@ export const resolveAntigravityProject = async (options: ResolveOptions = {}): P
     selected = ranked[0]?.project ?? null;
   }
 
-  // A worktree must branch from the repository root, never from the subdirectory the call came from.
+  // Dispatch snapshots anchor at the repository root, never at the subdirectory the call came from.
   const owningFolder = cwd && selected
     ? deepestWorkspaceFolder(selected, normalizeForCompare(cwd))
     : undefined;

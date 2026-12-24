@@ -4,7 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { run } from "../src/exec.js";
 import {
+  HERMES_DISPATCH_FAILED_PREFIX,
   RUN_STATE_DIR,
+  clearRunState,
   formatDispatchSentinel,
   formatFailedSentinel,
   readRunState,
@@ -17,14 +19,16 @@ import {
   NOISY_RESULT_TOOLS,
   createStreamFormatter,
   formatStreamLine,
+  openRunLog,
 } from "../src/run-log.js";
 
 const D = "\u00b7";
 
 /** The CLI as a caller runs it: a real child process, so exit codes and stream order are real too. */
-const waitFor = (runId: string): ReturnType<typeof run> =>
+const waitFor = (runId: string, env?: NodeJS.ProcessEnv): ReturnType<typeof run> =>
   run(process.execPath, ["--import", "tsx", "src/wait.ts", runId], {
     cwd: path.resolve(import.meta.dirname, ".."),
+    env: env ? { ...process.env, ...env } : undefined,
     timeoutMs: 20_000,
   });
 
@@ -259,7 +263,7 @@ test("the wait CLI settles a run with no record as FAILED instead of tailing for
   });
   assert.equal(readRunState(runId), null, "the fixture must start with no record at all");
 
-  const output = await waitFor(runId);
+  const output = await waitFor(runId, { HERMES_WAIT_MISSING_GRACE_MS: "100" });
 
   assert.equal(output.timedOut, false, "a missing record must settle, not poll out the deadline");
   assert.equal(output.code, 1, output.stderr);
@@ -461,4 +465,162 @@ test("a stale running snapshot is re-read before a run is declared abandoned", (
   assert.equal(liveReads, 0, "a snapshot that is not abandoned does not re-read");
   assert.equal(live.completed, null);
   assert.equal(live.abandoned, null);
+});
+
+test("wait.js polls the run registry, streams the log tail and reports the result", async (t) => {
+  const runId = `test-tail-${process.pid}-${Date.now().toString(36)}`;
+  const statePath = runStatePath(runId);
+  const logPath = runLogPath(runId);
+  const result = { success: true, runId, message: "done", durationMs: 4_000 };
+  fs.mkdirSync(RUN_STATE_DIR, { recursive: true });
+  fs.writeFileSync(statePath, JSON.stringify({ status: "running", runId, result: undefined }), "utf8");
+  t.after(() => clearRunState(runId));
+
+  const child = waitFor(runId);
+
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const log = openRunLog(logPath);
+  log.write(["[Hermes:Tool] terminal (pnpm test)"]);
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  log.write(["[Hermes:Result] call-1 -> 67 passing"]);
+  await log.close();
+
+  await writeRunState({
+    status: "completed",
+    runId,
+    sessionName: "s",
+    repoRoot: "/repo",
+    baselineTreeSha: "tree",
+    startedAt: Date.now() - 4_000,
+    result,
+  });
+
+  const output = await child;
+  assert.equal(output.code, 0, output.stderr);
+  assert.match(output.stdout, new RegExp(`\\[Hermes Worker\\] Tailing run ${runId}`));
+  assert.match(output.stdout, /\[Hermes:Tool\] terminal \(pnpm test\)/);
+  assert.match(output.stdout, /\[Hermes:Result\] call-1 -> 67 passing/);
+  assert.ok(output.stdout.indexOf("[Hermes:Tool]") < output.stdout.indexOf("Telemetry"));
+  assert.ok(output.stdout.includes(formatDispatchSentinel(runId)));
+  assert.equal(output.stdout.includes(HERMES_DISPATCH_FAILED_PREFIX), false);
+  assert.match(output.stdout, /done/);
+  assert.equal(output.stdout.includes('{\n  "success"'), false);
+  assert.equal(readRunState(runId), null);
+  assert.equal(fs.existsSync(logPath), false);
+});
+
+test("wait.js streams log bytes that were already on disk before it started", async (t) => {
+  const runId = `test-prelog-${process.pid}-${Date.now().toString(36)}`;
+  const logPath = runLogPath(runId);
+  fs.mkdirSync(RUN_STATE_DIR, { recursive: true });
+  fs.writeFileSync(logPath, "[Hermes:Tool] written-before-the-tail\n", "utf8");
+  t.after(() => clearRunState(runId));
+
+  await writeRunState({
+    status: "completed",
+    runId,
+    sessionName: "s",
+    repoRoot: "/repo",
+    baselineTreeSha: "tree",
+    startedAt: Date.now(),
+    result: { success: true, durationMs: 1_000 },
+  });
+
+  const output = await waitFor(runId);
+  assert.equal(output.code, 0, output.stderr);
+  assert.match(output.stdout, /\[Hermes:Tool\] written-before-the-tail/);
+  assert.ok(output.stdout.indexOf("written-before-the-tail") < output.stdout.indexOf("Telemetry"));
+});
+
+test("wait.js emits the assistant summary ahead of the dispatch message and omits empty detail blocks", async (t) => {
+  const runId = `test-summary-${process.pid}-${Date.now().toString(36)}`;
+  t.after(() => clearRunState(runId));
+
+  await writeRunState({
+    status: "completed",
+    runId,
+    sessionName: "s",
+    repoRoot: "/repo",
+    baselineTreeSha: "tree",
+    startedAt: Date.now(),
+    result: {
+      success: true,
+      durationMs: 1_000,
+      summary: "Rewrote the token lookup and the run log renderer.",
+      message: "2 file(s) changed in /repo.",
+      tokens: { input: 300, output: 40, cache_read: 7 },
+    },
+  });
+
+  const output = await waitFor(runId);
+  assert.equal(output.code, 0, output.stderr);
+  assert.match(output.stdout, /\| tokens \| input 300 · output 40 · cache_read 7 · reasoning 0 · total 347 \|/);
+  assert.match(output.stdout, /\[Hermes Summary\]\nRewrote the token lookup and the run log renderer\./);
+  assert.ok(output.stdout.indexOf("[Hermes Summary]") < output.stdout.indexOf("2 file(s) changed"));
+  assert.equal(output.stdout.includes("[Hermes Result Detail]"), false);
+});
+
+test("wait.js fails immediately when the worker pid is already dead", async (t) => {
+  const runId = `test-dead-${process.pid}-${Date.now().toString(36)}`;
+  await writeRunState({
+    status: "running",
+    runId,
+    sessionName: "s",
+    repoRoot: "/repo",
+    baselineTreeSha: "tree",
+    startedAt: Date.now(),
+    workerPid: 2_147_483_647,
+  });
+  t.after(() => clearRunState(runId));
+
+  const output = await waitFor(runId);
+  assert.equal(output.code, 1);
+  assert.ok(output.stdout.includes(formatFailedSentinel(runId)));
+  assert.match(output.stdout, /\[Hermes Dispatch Telemetry\] FAILED/);
+  assert.match(output.stderr, /abandoned by dead worker pid 2147483647/);
+  assert.notEqual(readRunState(runId), null, "an abandoned run's record must not be cleared");
+});
+
+test("wait.js reports model in telemetry and files, warning, and pending writes in detail", async (t) => {
+  const runId = `test-detail-${process.pid}-${Date.now().toString(36)}`;
+  await writeRunState({
+    status: "completed",
+    runId,
+    sessionName: "s",
+    repoRoot: "/repo",
+    baselineTreeSha: "tree",
+    startedAt: Date.now(),
+    result: {
+      success: true,
+      durationMs: 1_000,
+      message: "2 file(s) changed in /repo.",
+      model: "deepseek-v4.1-flash",
+      provider: "opencode-go",
+      warning: "Attribution came from the native ledger.",
+      modifiedFiles: ["src/a.ts", "tests/a.test.ts"],
+      pendingWrites: [
+        { id: "mem-1", subsystem: "memory", action: "add", summary: "Recorded the invariant." },
+        { id: "skill-2", subsystem: "skills", action: "patch", summary: "Extended the playbook." },
+      ],
+    },
+  });
+  t.after(() => clearRunState(runId));
+
+  const output = await waitFor(runId);
+  assert.equal(output.code, 0, output.stderr);
+  assert.match(output.stdout, /\[Hermes Result Detail\]/);
+  assert.match(output.stdout, /\| model \| deepseek-v4\.1-flash \(opencode-go\) \|/);
+  assert.match(output.stdout, /- Warning: Attribution came from the native ledger\./);
+  assert.match(output.stdout, /- Files Changed: 2 \(src\/a\.ts, tests\/a\.test\.ts\)/);
+  assert.match(output.stdout, /- Pending Writes: 2/);
+  assert.match(output.stdout, /mem-1 \(memory\): add -> Recorded the invariant\./);
+  assert.match(output.stdout, /skill-2 \(skills\): patch -> Extended the playbook\./);
+  assert.ok(output.stdout.indexOf("[Hermes Result Detail]") < output.stdout.indexOf("2 file(s) changed"));
+  assert.equal(readRunState(runId), null);
+});
+
+test("wait.js refuses a path-traversing run id", async () => {
+  const output = await waitFor("../../evil");
+  assert.notEqual(output.code, 0);
+  assert.match(output.stderr, /invalid run id/);
 });

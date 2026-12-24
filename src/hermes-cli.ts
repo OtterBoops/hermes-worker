@@ -7,10 +7,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { EXIT_GRACE_MS, KILL_FALLBACK_MS, isWindows, killProcessTree, run, runGit } from "./exec.js";
 import {
-  BLOCKED_DIRECTORY_SEGMENTS,
-  BLOCKED_PATH_PATTERNS,
   hasAlternateDataStream,
   injectWorkerBoundary,
+  isBlockedRelativePath,
   normalizeGuardrailPath,
   scanPromptForSecrets,
   validateModifiedFiles,
@@ -133,7 +132,7 @@ export interface DispatchResult {
   /** What actually answered, which is not always what was requested: Hermes falls back on 429. */
   model: string | null;
   provider: string | null;
-  /** True when the Go allowance was refused and a different model answered. Treated as a hard failure —
+  /** True when the requested model was refused by its provider and a different model answered. Treated as a hard failure:
    * the dispatch never silently lands on a fallback model. */
   modelFallback: boolean;
   warning: string | null;
@@ -187,8 +186,6 @@ export interface RunningDispatchResult {
 export type DispatchOutcome = DispatchResult | RunningDispatchResult;
 
 const MAX_DIFF_CHARS = 400_000;
-/** `.env` itself is secret, `.env.example` is the documented template. */
-const ENV_TEMPLATE = /^\.env\.(example|template)$/i;
 
 const truncateTitle = (prompt: string, limit: number): string => {
   const flat = prompt.replace(/\s+/g, " ").trim();
@@ -1319,21 +1316,6 @@ export const resolveHooksDir = (repoRoot: string): Promise<string | null> => git
 /** The repository's own config: a value written there (alias, fsmonitor, hooksPath) runs on the caller's next git command. */
 export const resolveGitConfigPath = (repoRoot: string): Promise<string | null> => gitPath(repoRoot, "config");
 
-/** The one blocked-path rule: the violation scan and the revert that follows it must agree. */
-const isBlockedRelativePath = (posix: string): boolean => {
-  const normalized = normalizeGuardrailPath(posix);
-  const segments = normalized.split("/").filter(Boolean);
-  // An ignored directory is listed as the directory alone, so every segment of it is a directory.
-  const directories = normalized.endsWith("/") ? segments : segments.slice(0, -1);
-  // The same precedence validateModifiedFiles uses: a blocked directory wins over the exemption.
-  if (BLOCKED_DIRECTORY_SEGMENTS.some((pattern) => directories.some((directory) => pattern.test(directory)))) {
-    return true;
-  }
-  // Basename, like validateModifiedFiles: a nested `docs/.env.example` is the same template.
-  if (ENV_TEMPLATE.test(path.posix.basename(normalized))) return false;
-  return BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(normalized));
-};
-
 /**
  * A diff cannot see an ignored file at all, so the porcelain listing is the only place an
  * excluded .env can be caught. Renames are disabled so a move into or out of a blocked name
@@ -1502,12 +1484,7 @@ const isBlockedBaselinePath = (relative: string): boolean => {
   const posix = normalizeGuardrailPath(rawPosix);
   const segments = posix.split("/").filter(Boolean);
   if (segments.some((segment) => BASELINE_SKIP_SEGMENTS.has(isWindows ? segment.toLowerCase() : segment))) return true;
-  // A blocked directory is blocked whole: the name patterns alone miss `.env/local`.
-  const directories = segments.slice(0, -1);
-  if (BLOCKED_DIRECTORY_SEGMENTS.some((pattern) => directories.some((dir) => pattern.test(dir)))) return true;
-  const base = segments[segments.length - 1] ?? "";
-  if (ENV_TEMPLATE.test(base)) return false;
-  return BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(posix));
+  return isBlockedRelativePath(posix);
 };
 
 /** A throwaway index keeps every snapshot off the caller's own `.git/index`. */
@@ -1541,7 +1518,7 @@ export interface TreeSnapshot {
  * The checkout's working tree as a git tree object, built in a throwaway index: the caller's own
  * `.git/index` is never touched, and a staged addition, an unstaged edit, a deletion and an
  * untracked file all appear in the tree. That is what makes `<baseline> <after>` the review
- * boundary — no worktree, no commit, nothing written to the repository.
+ * boundary: no worktree, no commit, nothing written to the repository.
  */
 export const captureWorkingTreeSnapshot = async (repoRoot: string): Promise<TreeSnapshot> => {
   const indexFile = tempIndexPath("snapshot");
@@ -2337,7 +2314,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
           .filter(Boolean)
           .join(" and ");
         result.message =
-          `Security violation: ${changed} — changes reverted${reverted}.` +
+          `Security violation: ${changed} - changes reverted${reverted}.` +
           (adminUnrestored.length > 0 ? ` Files that could not be restored: ${adminUnrestored.join(", ")}.` : "") +
           unrestorable;
         return result;
@@ -2420,7 +2397,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         result.success = false;
         const reverted = await revertRun(blocked.created);
         await forgetConversation();
-        result.message = `Security violation: ${violations.join(", ")} — changes reverted${reverted}.${unrestorable}`;
+        result.message = `Security violation: ${violations.join(", ")} - changes reverted${reverted}.${unrestorable}`;
         return result;
       }
 
@@ -2558,7 +2535,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
   /**
    * The live child handle: published at every spawn, cleared the moment that child exits. It is
    * written even into a record another process has already settled, because a cancel can only kill a
-   * process it can find — the status and the result of that record are never touched here.
+   * process it can find; the status and the result of that record are never touched here.
    */
   const publishChildPid = (pid: number | null): Promise<void> => {
     live.childPid = pid;

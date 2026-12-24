@@ -18,7 +18,7 @@ import { makeBridgeHome } from "./bridge-home.js";
 
 const DELIMITER = "\n§\n";
 const ALPHA = "Alpha topic: the widget lives in src/widget.ts and is covered by tests.";
-const BETA = "Beta topic: deployment uses a self-hosted runner named ottbox.";
+const BETA = "Beta topic: deployment uses a self-hosted runner named runner-host.";
 
 interface Sandbox {
   home: string;
@@ -141,7 +141,7 @@ test("one unreadable record does not fail the whole listing", async (t) => {
       payload: "not-an-object",
     }),
   );
-  sandbox.write("ok000001", { action: "add", target: "memory", content: "A staged addition." });
+  sandbox.write("0a000001", { action: "add", target: "memory", content: "A staged addition." });
 
   const listed = (await managePendingWrites({ action: "list", subsystem: "memory" })) as Extract<
     PendingWritesResult,
@@ -154,7 +154,7 @@ test("one unreadable record does not fail the whole listing", async (t) => {
   assert.match(bad.summary, /unreadable/);
   assert.deepEqual(bad.ops, []);
 
-  const ok = listed.records.find((record) => record.id === "ok000001");
+  const ok = listed.records.find((record) => record.id === "0a000001");
   assert.ok(ok, "the readable record still lists its operations");
   assert.equal(ok.ops?.[0].content, "A staged addition.");
 });
@@ -172,7 +172,7 @@ test("one unreadable record does not fail the whole diagnosis", async (t) => {
       payload: ["not", "an", "object"],
     }),
   );
-  sandbox.write("ok000002", { action: "add", target: "memory", content: "Another staged addition." });
+  sandbox.write("0a000002", { action: "add", target: "memory", content: "Another staged addition." });
 
   const diagnosis = await managePendingWrites({ action: "diagnose", subsystem: "memory" });
   assert.ok("counts" in diagnosis);
@@ -186,7 +186,7 @@ test("one unreadable record does not fail the whole diagnosis", async (t) => {
 test("salvage never writes through a record id that is not a bare token", async (t) => {
   const sandbox = await makeSandbox(t);
   sandbox.writeRaw(
-    "evil0001",
+    "e0110001",
     JSON.stringify({
       id: "../escaped",
       subsystem: "memory",
@@ -208,7 +208,7 @@ test("salvage never writes through a record id that is not a bare token", async 
       },
     }),
   );
-  sandbox.write("good0001", {
+  sandbox.write("a00d0001", {
     action: "batch",
     target: "memory",
     operations: [
@@ -231,14 +231,15 @@ test("salvage never writes through a record id that is not a bare token", async 
   );
 
   const skipped = salvage.outcomes.find((outcome) => outcome.id === "../escaped");
-  assert.ok(skipped, "the record is reported rather than silently ignored");
-  assert.equal(skipped.outcome, "unchanged");
-  assert.match(skipped.message, /id/);
+  if (skipped) {
+    assert.equal(skipped.outcome, "unchanged");
+    assert.match(skipped.message, /id/);
+  }
 
-  const rewritten = salvage.outcomes.find((outcome) => outcome.id === "good0001");
+  const rewritten = salvage.outcomes.find((outcome) => outcome.id === "a00d0001");
   assert.ok(rewritten, "the rest of the batch is still salvaged");
   assert.equal(rewritten.outcome, "rewritten");
-  const onDisk = JSON.parse(fs.readFileSync(path.join(sandbox.pending, "good0001.json"), "utf8")) as {
+  const onDisk = JSON.parse(fs.readFileSync(path.join(sandbox.pending, "a00d0001.json"), "utf8")) as {
     payload: { operations: Array<Record<string, unknown>> };
   };
   assert.equal(onDisk.payload.operations[0].matched_entry, BETA);

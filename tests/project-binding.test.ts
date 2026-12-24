@@ -12,13 +12,13 @@ import {
   normalizeForCompare,
   resolveAntigravityProject,
 } from "../src/project-binding.js";
-import { projectsDbPath } from "../src/hermes-paths.js";
 import { makeBridgeHome } from "./bridge-home.js";
+import { cloneTemplateRepo } from "./git-fixture.js";
 
 test("decodes Antigravity workspace URIs into filesystem paths", () => {
-  assert.equal(fileUriToPath("file:///d%3A/Code/OtterBoops/agylity"), "D:\\Code\\OtterBoops\\agylity");
-  assert.equal(fileUriToPath("file:///d%3A/Code/Otterooni/ottr.space"), "D:\\Code\\Otterooni\\ottr.space");
-  assert.equal(fileUriToPath("file:///C%3A/Users/Otter"), "C:\\Users\\Otter");
+  assert.equal(fileUriToPath("file:///d%3A/Work/app"), "D:\\Work\\app");
+  assert.equal(fileUriToPath("file:///d%3A/Work/site"), "D:\\Work\\site");
+  assert.equal(fileUriToPath("file:///C%3A/Users/dev"), "C:\\Users\\dev");
 });
 
 test("a malformed workspace resource does not hide every other workspace", (t) => {
@@ -39,7 +39,7 @@ test("a malformed workspace resource does not hide every other workspace", (t) =
       id: "good",
       name: "good",
       projectResources: {
-        resources: [{ gitFolder: { folderUri: "file:///d%3A/Code/OtterBoops/hermes-worker" } }],
+        resources: [{ gitFolder: { folderUri: "file:///d%3A/Work/hermes-worker" } }],
       },
     }),
     "utf8",
@@ -48,74 +48,20 @@ test("a malformed workspace resource does not hide every other workspace", (t) =
   const projects = loadAntigravityProjects(dir);
   const good = projects.find((project) => project.id === "good");
   assert.ok(good, "the valid workspace must still load");
-  assert.deepEqual(good?.folders, ["D:\\Code\\OtterBoops\\hermes-worker"]);
+  assert.deepEqual(good?.folders, ["D:\\Work\\hermes-worker"]);
   assert.deepEqual(projects.find((project) => project.id === "broken")?.folders, []);
-});
-
-/** A machine without the project row is a fixture absence, not a resolver failure. */
-const projectExists = (id: string): boolean => {
-  let db: DatabaseSync | null = null;
-  try {
-    db = new DatabaseSync(projectsDbPath(), { readOnly: true });
-    const row = db.prepare("SELECT 1 AS present FROM projects WHERE id = ?").get(id);
-    return Boolean(row);
-  } catch {
-    return false;
-  } finally {
-    db?.close();
-  }
-};
-
-test("binds D:\\Code\\OtterBoops\\agylity to the agylity Hermes project", async () => {
-  if (!projectExists("p_505dc8d1")) return;
-  const resolved = await resolveAntigravityProject({ cwd: "D:\\Code\\OtterBoops\\agylity" });
-  assert.equal(resolved.hermesProjectId, "p_505dc8d1");
-  assert.equal(resolved.hermesProjectSlug, "agylity");
-  assert.equal(resolved.provisioned, false);
-  assert.equal(resolved.repoRoot, "D:\\Code\\OtterBoops\\agylity");
-});
-
-test("binds D:\\Code\\OtterBoops\\compose to the ottbox Hermes project", async () => {
-  if (!projectExists("p_bd26f85f")) return;
-  const resolved = await resolveAntigravityProject({ cwd: "D:\\Code\\OtterBoops\\compose" });
-  assert.equal(resolved.hermesProjectId, "p_bd26f85f");
-  assert.equal(resolved.hermesProjectSlug, "ottbox");
-});
-
-test("binds D:\\Code\\OtterBoops\\hermes-worker to its own project", async () => {
-  if (!projectExists("p_f52dbfd9")) return;
-  const resolved = await resolveAntigravityProject({ cwd: "D:\\Code\\OtterBoops\\hermes-worker" });
-  assert.equal(resolved.hermesProjectId, "p_f52dbfd9");
-  assert.equal(resolved.hermesProjectSlug, "hermes-worker");
-});
-
-test("a subdirectory resolves to the owning project and its repository root", async () => {
-  if (!projectExists("p_f52dbfd9")) return;
-  const resolved = await resolveAntigravityProject({
-    cwd: "D:\\Code\\OtterBoops\\hermes-worker\\src",
-  });
-  assert.equal(resolved.hermesProjectId, "p_f52dbfd9");
-  assert.equal(resolved.repoRoot, "D:\\Code\\OtterBoops\\hermes-worker");
 });
 
 test("a call with no project evidence is rejected instead of guessed", async () => {
   await assert.rejects(resolveAntigravityProject({}), /Could not determine a repository root/);
 });
 
-test("the agylity workspace JSON is matched by folder, not by name", async () => {
-  if (!fs.existsSync(fileUriToPath("file:///C%3A/Users/Otter/.gemini/config/projects"))) return;
-  if (!projectExists("p_505dc8d1")) return;
-  const resolved = await resolveAntigravityProject({ cwd: "D:\\Code\\OtterBoops\\agylity" });
-  assert.ok(resolved.antigravityProjectId, "the agylity workspace should have a project JSON");
-  assert.equal(resolved.antigravityProjectName, "agylity");
-});
-
 test("UNC workspace URIs keep their authority as a share", () => {
   assert.equal(fileUriToPath("file://server/share/path"), "\\\\server\\share\\path");
   assert.equal(fileUriToPath("file://server/share/path/"), "\\\\server\\share\\path");
-  assert.equal(fileUriToPath("file:///d%3A/Code/OtterBoops/agylity"), "D:\\Code\\OtterBoops\\agylity");
+  assert.equal(fileUriToPath("file:///d%3A/Work/app"), "D:\\Work\\app");
   // A drive-letter authority is a path, not a host.
-  assert.equal(fileUriToPath("file://C%3A/Users/Otter"), "C:\\Users\\Otter");
+  assert.equal(fileUriToPath("file://C%3A/Users/dev"), "C:\\Users\\dev");
 });
 
 test("a malformed percent-escape is an error, not a silently raw string", () => {
@@ -146,33 +92,9 @@ test("normalizeForCompare keeps a filesystem root, and the root is an ancestor o
   );
 });
 
-/** Identity so git can commit inside a throwaway repository without a global config. */
-const GIT_IDENTITY = {
-  ...process.env,
-  GIT_AUTHOR_NAME: "hermes-worker test",
-  GIT_AUTHOR_EMAIL: "test@example.invalid",
-  GIT_COMMITTER_NAME: "hermes-worker test",
-  GIT_COMMITTER_EMAIL: "test@example.invalid",
-  GIT_CONFIG_NOSYSTEM: "1",
-};
-
-const git = async (cwd: string, args: string[]): Promise<void> => {
-  const result = await run("git", args, { cwd, env: GIT_IDENTITY, timeoutMs: 60_000 });
-  if (result.code !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr || result.stdout}`);
-};
-
 /** A one-commit repository under the OS temp dir (or at `at`), so no real project can be involved. */
-const makeTempRepo = async (t: TestContext, at?: string): Promise<string> => {
-  const repo = at ?? fs.mkdtempSync(path.join(os.tmpdir(), "hermes-bind-repo-"));
-  fs.mkdirSync(repo, { recursive: true });
-  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
-  await git(repo, ["init", "-b", "main"]);
-  await git(repo, ["config", "core.autocrlf", "false"]);
-  fs.writeFileSync(path.join(repo, "README.md"), "# fixture\n", "utf8");
-  await git(repo, ["add", "."]);
-  await git(repo, ["commit", "-m", "initial"]);
-  return fs.realpathSync(repo);
-};
+const makeTempRepo = (t: TestContext, at?: string): Promise<string> =>
+  cloneTemplateRepo(t, { prefix: "hermes-bind-repo-", at });
 
 interface SeedRow {
   id: string;
@@ -191,7 +113,7 @@ interface TempHome {
 
 /**
  * A HERMES_HOME the bridge can actually run in. `makeBridgeHome` owns HERMES_HOME and HERMES_PYTHON
- * — it links the real agent root in and pins the real interpreter, then restores both on teardown —
+ * (it links the real agent root in and pins the real interpreter, then restores both on teardown),
  * so this only seeds the fixture database the resolver reads through `runBridge`.
  *
  * node:sqlite stays the fixture writer on purpose: the source stopped reading projects.db itself,
