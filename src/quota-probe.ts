@@ -292,17 +292,16 @@ const hubDirOf = (options: QuotaProbeOptions): string =>
 
 /** One PowerShell spawn: two spawns would cost more than the budget the probe is allowed. */
 const POWERSHELL_DISCOVERY = [
-  "$p = Get-CimInstance Win32_Process -Filter \"Name = 'language_server.exe'\" | Where-Object { $_.CommandLine -match '--csrf_token' } | Select-Object -First 1",
+  "$p = Get-CimInstance Win32_Process -Filter \"Name LIKE 'language_server%.exe'\" | Where-Object { $_.CommandLine -match '--csrf_token' } | Select-Object -First 1",
   "if (-not $p) { exit 0 }",
   "$token = [regex]::Match($p.CommandLine, '--csrf_token[= ]+([^ ]+)').Groups[1].Value",
   "if (-not $token) { exit 0 }",
   "Write-Output ('CSRF=' + $token)",
   "$ports = @()",
   "foreach ($line in (netstat -ano)) {",
-  "  if ($line -notmatch '^\\s*TCP\\s+\\S+:(\\d+)\\s') { continue }",
-  "  $port = $Matches[1]",
-  "  if (($line -split '\\s+') -notcontains ([string]$p.ProcessId)) { continue }",
-  "  $ports += $port",
+  "  if ($line -notmatch '^\\s*TCP\\s+\\S+:(\\d+)\\s+\\S+\\s+LISTENING\\s+(\\d+)\\s*$') { continue }",
+  "  if ($Matches[2] -ne ([string]$p.ProcessId)) { continue }",
+  "  $ports += $Matches[1]",
   "}",
   "if ($ports.Count -gt 0) { Write-Output ('PORTS=' + ($ports -join ',')) }",
 ].join("\n");

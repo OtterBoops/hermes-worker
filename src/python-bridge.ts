@@ -683,22 +683,26 @@ def op_session_info(request):
     if not db_path.exists():
         return out
 
+    db = None
     try:
         from hermes_state import SessionDB
 
         db = SessionDB(db_path=db_path, read_only=True)
     except Exception:
-        return out
+        db = None
+
+    def _get_session_row(sid):
+        if db is not None:
+            try:
+                return db.get_session(sid)
+            except Exception:
+                pass
+        return _session_row_readonly(db_path, sid)
 
     # SessionDB is a whitelisted facade over the storage layer: _conn and raw SQL are gone, so a
-    # read goes through get_session/get_messages or it raises AttributeError.
+    # read goes through get_session/get_messages or falls back to _session_row_readonly.
     try:
-        try:
-            row = db.get_session(session_id)
-        except Exception:
-            # The facade needs the full schema; a store it refuses is still readable for the few
-            # columns this needs, and losing the attribution entirely is the worse failure.
-            row = _session_row_readonly(db_path, session_id)
+        row = _get_session_row(session_id)
 
         if isinstance(row, dict):
             model_val = row.get("model")
@@ -720,17 +724,19 @@ def op_session_info(request):
             while isinstance(parent, str) and parent and parent not in seen and depth < 100:
                 seen.add(parent)
                 depth += 1
-                ancestor = db.get_session(parent)
+                ancestor = _get_session_row(parent)
                 parent = ancestor.get("parent_session_id") if isinstance(ancestor, dict) else None
         except Exception:
             pass
         out["compactionCount"] = max(out["compactionCount"], depth)
 
         tip_id = out["tipSessionId"] or session_id
-        try:
-            msgs = db.get_messages(tip_id, limit=20, latest=True)
-        except Exception:
-            msgs = []
+        msgs = []
+        if db is not None:
+            try:
+                msgs = db.get_messages(tip_id, limit=20, latest=True)
+            except Exception:
+                msgs = []
         for msg in reversed(msgs if isinstance(msgs, list) else []):
             if isinstance(msg, dict) and msg.get("role") == "assistant":
                 r = msg.get("reasoning_content") or msg.get("reasoning")
@@ -741,10 +747,11 @@ def op_session_info(request):
                     out["lastAssistantSummary"] = c.strip()[:1500]
                 break
     finally:
-        try:
-            db.close()
-        except Exception:
-            pass
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
 
     return out
 

@@ -9,6 +9,7 @@ import { EXIT_GRACE_MS, KILL_FALLBACK_MS, isWindows, killProcessTree, run, runGi
 import {
   BLOCKED_DIRECTORY_SEGMENTS,
   BLOCKED_PATH_PATTERNS,
+  hasAlternateDataStream,
   injectWorkerBoundary,
   normalizeGuardrailPath,
   scanPromptForSecrets,
@@ -825,6 +826,7 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
 
     child.on("error", (error: Error) => {
       spawnError = error.message;
+      settle(null);
     });
 
     const settle = (code: number | null): void => {
@@ -1495,9 +1497,11 @@ const sweepCreatedBlockedPaths = async (
 const BASELINE_SKIP_SEGMENTS = new Set([".git", "node_modules"]);
 
 const isBlockedBaselinePath = (relative: string): boolean => {
-  const posix = relative.replace(/\\/g, "/");
+  const rawPosix = relative.replace(/\\/g, "/");
+  if (hasAlternateDataStream(rawPosix)) return true;
+  const posix = normalizeGuardrailPath(rawPosix);
   const segments = posix.split("/").filter(Boolean);
-  if (segments.some((segment) => BASELINE_SKIP_SEGMENTS.has(segment))) return true;
+  if (segments.some((segment) => BASELINE_SKIP_SEGMENTS.has(isWindows ? segment.toLowerCase() : segment))) return true;
   // A blocked directory is blocked whole: the name patterns alone miss `.env/local`.
   const directories = segments.slice(0, -1);
   if (BLOCKED_DIRECTORY_SEGMENTS.some((pattern) => directories.some((dir) => pattern.test(dir)))) return true;
@@ -1649,7 +1653,7 @@ export const restoreWorkingTreeSnapshot = async (
     const target = path.resolve(repoRoot, relative);
     // A tree entry cannot escape the repository; a delete driven by one must not try.
     if (!isInsidePath(repoRoot, target)) continue;
-    await fsp.rm(target, { force: true }).catch(() => undefined);
+    await fsp.rm(target, { recursive: true, force: true }).catch(() => undefined);
     deleted.push(relative);
     // A directory the run created is part of its work too: rmdir refuses the moment it is not empty.
     let parent = path.dirname(target);
@@ -2075,7 +2079,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
     try {
       if (sessionId && previousAfterTreeSha && previousAfterTreeSha !== baselineTreeSha) {
         const delta = workspaceDeltaPrompt(
-          await gitDiffNames(repoRoot, [], previousAfterTreeSha, baselineTreeSha),
+          await gitDiffNames(repoRoot, [], previousAfterTreeSha, baselineTreeSha).catch(() => []),
         );
         if (delta) promptText = `${delta}\n\n${promptText}`;
       }
@@ -2369,13 +2373,14 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       result.provider = attributedProvider;
       warnOnClampedReasoning(sessionRow);
 
-      const requestedModel = options.model || DEFAULT_MODEL;
+      const isResumed = Boolean(resumeTarget) && !result.sessionRotated;
+      const requestedModel = options.model || (isResumed ? (sessionRow?.model ?? usage?.model ?? DEFAULT_MODEL) : DEFAULT_MODEL);
       // A fallback is either explicit in the session's routing record, or proven by the ledger
       // naming a model nobody asked for. An absent ledger proves nothing in either direction.
       const fallbackProven =
         sessionRow?.fallbackActive === true ||
         (usage !== null && usage.model !== null && !sameModelId(usage.model, requestedModel));
-      if (!result.abortedFallback) result.modelFallback = fallbackProven;
+      result.modelFallback = result.abortedFallback || fallbackProven;
 
       if (result.modelFallback) {
         const fallbackWarning =
@@ -2388,6 +2393,8 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       }
 
       if (usage?.failed && usage.failure) result.error = result.error ?? usage.failure;
+
+      if (isRunCancelled(runId)) return cancelled();
 
       if (result.modelFallback) {
         const reverted = await revertRun(blocked.created);
@@ -2416,6 +2423,8 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         result.message = `Security violation: ${violations.join(", ")} — changes reverted${reverted}.${unrestorable}`;
         return result;
       }
+
+      if (isRunCancelled(runId)) return cancelled();
 
       // The checkout is the only copy of the work: it stays where it is, whatever the verification
       // said, and the caller decides what to do with it.
@@ -2600,8 +2609,10 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
 
   const raced = await raceFastWait(completion, fastWaitSeconds);
   if (raced.done) {
-    // Nobody was handed a waitCommand, so the record nobody will read is litter in tmpdir.
-    await clearRunState(runId).catch(() => undefined);
+    // Keep the run record when changes landed in the checkout so action=discard can revert them.
+    if (!raced.value.changesKept) {
+      await clearRunState(runId).catch(() => undefined);
+    }
     return raced.value;
   }
 
@@ -2658,6 +2669,23 @@ export const manageWorktree = async (options: {
 
   const runId = match[1];
   const activeRun = readRunState(runId);
+
+  // Resolve and verify the target repository BEFORE cancelling or mutating anything.
+  const topLevel = await runGit(options.cwd, ["rev-parse", "--show-toplevel"]);
+  if (!topLevel.ok) {
+    return {
+      success: false,
+      message: `${options.cwd} is not a git repository: ${(topLevel.stderr || topLevel.stdout).trim()}`,
+    };
+  }
+  const repoRoot = path.resolve(topLevel.stdout.trim());
+
+  if (activeRun?.repoRoot && !samePath(activeRun.repoRoot, repoRoot)) {
+    return {
+      success: false,
+      message: `Refusing to ${options.action} '${handle}': run '${runId}' belongs to ${activeRun.repoRoot}, not ${repoRoot}.`,
+    };
+  }
 
   // Cancel is the only action allowed to interrupt a live run: it kills the tree and settles the run
   // record, interrupts the Gateway turn, and the revert below is what puts the checkout back.
@@ -2734,16 +2762,6 @@ export const manageWorktree = async (options: {
     };
   }
 
-  // A call from a subdirectory must still act on the repository root the run executed in.
-  const topLevel = await runGit(options.cwd, ["rev-parse", "--show-toplevel"]);
-  if (!topLevel.ok) {
-    return {
-      success: false,
-      message: `${options.cwd} is not a git repository: ${(topLevel.stderr || topLevel.stdout).trim()}`,
-    };
-  }
-  const repoRoot = path.resolve(topLevel.stdout.trim());
-
   const baselineTreeSha = activeRun?.baselineTreeSha ?? null;
   if (baselineTreeSha) {
     // A completed run recorded the tree it ended on; a cancelled or crashed one has only what is on
@@ -2771,6 +2789,22 @@ export const manageWorktree = async (options: {
     // the next dispatch starts from what is actually there.
     if (activeRun?.conversationId) {
       await clearConversationSession(activeRun.conversationId, repoRoot).catch(() => undefined);
+    }
+    if (options.action === "cancel") {
+      // Keep the settled cancelled record so isRunCancelled() still sees it, while pinning
+      // afterTreeSha to baselineTreeSha so a repeat cancel cannot snapshot/wipe later user edits.
+      const latest = readRunState(runId) ?? activeRun;
+      if (latest) {
+        const prevResult =
+          latest.result && typeof latest.result === "object" ? (latest.result as Record<string, unknown>) : {};
+        await writeRunState({
+          ...latest,
+          status: "completed",
+          result: { ...prevResult, cancelled: true, afterTreeSha: baselineTreeSha },
+        }).catch(() => undefined);
+      }
+    } else {
+      await clearRunState(runId).catch(() => undefined);
     }
 
     const verb = options.action === "cancel" ? "Cancelled" : "Discarded";

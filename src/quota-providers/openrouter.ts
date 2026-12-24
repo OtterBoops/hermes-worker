@@ -99,10 +99,11 @@ export const probeOpenRouterKey = async (
   options: OpenRouterProbeOptions = {},
 ): Promise<OpenRouterKeyInfo | null> => {
   const key =
-    options.openRouterKey ||
-    process.env.OPENROUTER_API_KEY ||
-    readHermesEnv("OPENROUTER_API_KEY") ||
-    "";
+    options.openRouterKey !== undefined
+      ? options.openRouterKey
+      : process.env.OPENROUTER_API_KEY ||
+        readHermesEnv("OPENROUTER_API_KEY") ||
+        "";
   if (!key) return null;
   const base = (options.openRouterUrl ?? OPENROUTER_DEFAULT_URL).replace(/\/+$/, "");
   try {

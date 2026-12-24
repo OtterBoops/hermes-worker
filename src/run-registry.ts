@@ -380,9 +380,12 @@ const withConversationLock = async <T>(work: () => Promise<T>): Promise<T> => {
       const handle = await fsp.open(conversationLockPath(), "wx");
       try {
         await handle.writeFile(String(process.pid), "utf8");
-      } finally {
-        await handle.close();
+      } catch (writeErr) {
+        await handle.close().catch(() => undefined);
+        await fsp.rm(conversationLockPath(), { force: true }).catch(() => undefined);
+        throw writeErr;
       }
+      await handle.close();
       owned = true;
       break;
     } catch (error) {

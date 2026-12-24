@@ -206,7 +206,7 @@ const makeTempHome = async (t: TestContext, rows: SeedRow[]): Promise<TempHome> 
   try {
     db = new DatabaseSync(path.join(home, "projects.db"));
     db.exec(
-      `CREATE TABLE projects (id TEXT PRIMARY KEY, slug TEXT, name TEXT, primary_path TEXT, archived INTEGER);
+      `CREATE TABLE projects (id TEXT PRIMARY KEY, slug TEXT, name TEXT, primary_path TEXT, archived INTEGER, created_at TEXT DEFAULT '');
        CREATE TABLE project_folders (project_id TEXT, path TEXT);`,
     );
     for (const row of rows) {

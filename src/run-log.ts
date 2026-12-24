@@ -359,6 +359,7 @@ export const openRunLog = (logPath: string): RunLog => {
   // source of truth and the tail is a convenience.
   stream.on("error", () => undefined);
   let closed = false;
+  let closePromise: Promise<void> | null = null;
 
   return {
     write: (lines: string[]): void => {
@@ -366,11 +367,12 @@ export const openRunLog = (logPath: string): RunLog => {
       stream.write(`${lines.join("\n")}\n`);
     },
     close: async (): Promise<void> => {
-      if (closed) return;
+      if (closePromise) return closePromise;
       closed = true;
-      await new Promise<void>((resolve) => {
+      closePromise = new Promise<void>((resolve) => {
         stream.end(() => resolve());
       });
+      return closePromise;
     },
   };
 };

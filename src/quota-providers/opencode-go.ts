@@ -130,12 +130,14 @@ export const probeOpenCodeQuota = async (
   options: OpenCodeProbeOptions = {},
 ): Promise<OpenCodeQuota | null> => {
   // Env first (a dispatcher may inject it), then Hermes' own .env, which is where `hermes auth` writes it.
+  // An explicit empty string (`openCodeKey: ""`) means "no key", never fall back to host .env.
   const key =
-    options.openCodeKey ||
-    process.env.OPENCODE_GO_API_KEY ||
-    process.env.OPENCODE_API_KEY ||
-    readHermesEnv("OPENCODE_GO_API_KEY") ||
-    "";
+    options.openCodeKey !== undefined
+      ? options.openCodeKey
+      : process.env.OPENCODE_GO_API_KEY ||
+        process.env.OPENCODE_API_KEY ||
+        readHermesEnv("OPENCODE_GO_API_KEY") ||
+        "";
   if (!key) return null;
   const base = (options.openCodeUrl ?? OPENCODE_DEFAULT_URL).replace(/\/+$/, "");
   try {

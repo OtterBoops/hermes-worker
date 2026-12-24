@@ -85,7 +85,7 @@ const isInside = (root: string, target: string): boolean => {
  * drive-relative path, and it defeats the patterns below: `.env:stream` is not `.env`. POSIX
  * forbids nothing here, so a legitimate filename containing ':' must not be refused.
  */
-const hasAlternateDataStream = (relative: string): boolean => isWindows && relative.includes(":");
+export const hasAlternateDataStream = (relative: string): boolean => isWindows && relative.includes(":");
 
 const isMissing = (error: unknown): boolean => {
   const code = (error as NodeJS.ErrnoException).code;
@@ -150,7 +150,7 @@ const physicalEscape = (root: string, target: string, realRoot: string): boolean
     } catch (error) {
       if (!isMissing(error)) return true;
       const parent = path.dirname(existing);
-      if (parent === existing) return false;
+      if (parent === existing) return true;
       existing = parent;
     }
   }
@@ -198,6 +198,28 @@ export const validateModifiedFiles = (files: string[], repoRoot: string): Modifi
     if (realRoot && physicalEscape(root, absolute, realRoot)) {
       violations.push(file);
       continue;
+    }
+    // Also check resolved in-repo symlink targets so `src/harmless.txt -> ../.env` cannot bypass blocklists.
+    if (realRoot) {
+      try {
+        const realTarget = fs.realpathSync(absolute);
+        const realRel = normalizeGuardrailPath(toPosix(path.relative(realRoot, realTarget)));
+        if (realRel && realRel !== relative) {
+          const realSegs = realRel.split("/").filter((s) => s && s !== ".");
+          const realDirs = realSegs.slice(0, -1);
+          const realBase = path.posix.basename(realRel);
+          if (
+            BLOCKED_DIRECTORY_SEGMENTS.some((pattern) => realDirs.some((dir) => pattern.test(dir))) ||
+            (!ENV_TEMPLATES.has(realBase.toLowerCase()) &&
+              BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(realRel)))
+          ) {
+            violations.push(file);
+            continue;
+          }
+        }
+      } catch {
+        // Missing target already verified by physicalEscape/danglingLinkEscapes above.
+      }
     }
     if (ENV_TEMPLATES.has(base.toLowerCase())) continue;
     if (BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(relative))) {

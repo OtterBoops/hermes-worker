@@ -455,3 +455,16 @@ test("trailing spaces and dots in path segments are stripped on Windows", () => 
     assert.equal(verdict.valid, true);
   }
 });
+
+test("an in-repo symlink pointing to a blocked secret file is rejected", (t) => {
+  const inside = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-guard-inrepo-secret-"));
+  t.after(() => fs.rmSync(inside, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(inside, ".env"), "SECRET=1\n", "utf8");
+  fs.mkdirSync(path.join(inside, "src"), { recursive: true });
+  const link = path.join(inside, "src", "harmless.txt");
+  if (!linkFile(path.join(inside, ".env"), link)) return;
+
+  const verdict = validateModifiedFiles(["src/harmless.txt"], inside);
+  assert.equal(verdict.valid, false, "symlink to in-repo .env must be blocked");
+  assert.deepEqual(verdict.violations, ["src/harmless.txt"]);
+});

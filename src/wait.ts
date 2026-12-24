@@ -159,6 +159,7 @@ interface ResultShape {
   success?: unknown;
   timedOut?: unknown;
   cancelled?: unknown;
+  changesKept?: unknown;
   durationMs?: unknown;
   toolEvents?: unknown;
   tokens?: unknown;
@@ -456,9 +457,11 @@ const finish = async (runId: string, state: RunState): Promise<void> => {
     process.stdout.write(`${defuseSentinels(result.message.trim())}\n`);
   }
 
-  // A cancelled run's record is the only copy of the baseline tree and session id a cancel retries
-  // from: the canceler owns that record's lifetime, not the waiter.
-  if (result?.cancelled !== true) await clearRunState(runId).catch(() => undefined);
+  // A cancelled run's record is needed for cancel retry, and a run with kept changes needs its
+  // snapshot record so `hermes_worktree_action action=discard` can revert it.
+  if (result?.cancelled !== true && result?.changesKept !== true) {
+    await clearRunState(runId).catch(() => undefined);
+  }
   // Derived from the same verdict the sentinel carries: two derivations let the exit code contradict it.
   process.exitCode = telemetry.status === "SUCCESS" ? 0 : 1;
 };
@@ -538,6 +541,7 @@ const main = async (): Promise<void> => {
     // publish a result hangs the caller for two hours on a run that is already over.
     const verdict = state ? recheckAbandoned(runId, state) : { completed: null, abandoned: null };
     if (verdict.completed) {
+      tail.pump(process.stdout);
       tail.close();
       await finish(runId, verdict.completed);
       return;

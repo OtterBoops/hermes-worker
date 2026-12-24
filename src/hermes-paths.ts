@@ -56,20 +56,24 @@ export const readHermesConfigProvider = (
     return null;
   }
   let inModel = false;
+  let modelChildIndent: number | null = null;
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
     const indent = line.length - line.trimStart().length;
     if (indent === 0) {
       inModel = /^model\s*:/.test(trimmed);
+      modelChildIndent = null;
       continue;
     }
     if (!inModel) continue;
+    if (modelChildIndent === null) modelChildIndent = indent;
+    if (indent !== modelChildIndent) continue;
     const match = /^provider\s*:\s*(.+)$/.exec(trimmed);
     if (!match) continue;
-    // Strip inline comments only outside quotes, then unwrap a matched quote pair.
-    const rawValue = match[1].trim().replace(/\s+#.*$/, "");
-    const value = rawValue.replace(/^(["'])(.*)\1$/, "$2").trim();
+    const rest = match[1].trim();
+    const quoted = /^(["'])((?:\\.|(?!\1).)*)\1(?:\s+#.*)?$/.exec(rest);
+    const value = (quoted ? quoted[2] : rest.replace(/\s+#.*$/, "")).trim();
     return value.length > 0 ? value : null;
   }
   return null;
