@@ -107,6 +107,32 @@ export interface ToolEvent {
   detail?: string;
 }
 
+export interface FileDiffStat {
+  path: string;
+  status: string;
+  added: number;
+  removed: number;
+  binary?: boolean;
+}
+
+export interface DiffStats {
+  files: FileDiffStat[];
+  totals: {
+    files: number;
+    added: number;
+    removed: number;
+  };
+}
+
+export interface VerificationReceipt {
+  command: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  passed: boolean;
+  turns: number;
+  summary?: string;
+}
+
 export interface DispatchResult {
   /** Present on every answer: `running` means the run outlived the fast-wait window. */
   status?: "completed" | "running";
@@ -123,6 +149,7 @@ export interface DispatchResult {
   baselineTreeSha: string;
   afterTreeSha: string | null;
   modifiedFiles: string[];
+  diffStats?: DiffStats;
   diff: string;
   diffTruncated: boolean;
   /** True when the diff body was withheld on request. */
@@ -155,6 +182,8 @@ export interface DispatchResult {
   verifyExitCode: number | null;
   /** True when the last verifyCommand was killed at its timeout instead of finishing. */
   verifyTimedOut: boolean;
+  /** Structured receipt for the last verifyCommand run; null when none ran. */
+  verification?: VerificationReceipt | null;
   /** True when the session hit maxCompacts and the dispatch continued in a fresh one. */
   sessionRotated: boolean;
   /** True when the fallback model answered turn 1 and the child was killed before it could finish. */
@@ -1583,6 +1612,122 @@ const gitDiffNames = async (
   return splitNul(result.stdout);
 };
 
+const emptyDiffStats = (): DiffStats => ({
+  files: [],
+  totals: { files: 0, added: 0, removed: 0 },
+});
+
+const parseNumstatCount = (value: string): number => {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+};
+
+/**
+ * Per-file status and line counts between two tree snapshots using NUL-delimited plumbing so
+ * paths with spaces, quotes, or Unicode never break parsing. Binary entries report 0/0 with
+ * `binary: true` instead of NaN.
+ */
+export const diffTreeStats = async (
+  repoRoot: string,
+  baselineTreeSha: string,
+  afterTreeSha: string,
+): Promise<DiffStats> => {
+  if (!baselineTreeSha || !afterTreeSha || baselineTreeSha === afterTreeSha) {
+    return emptyDiffStats();
+  }
+
+  const [nameStatusResult, numstatResult] = await Promise.all([
+    runGit(repoRoot, [
+      "-c",
+      "core.quotePath=false",
+      "diff",
+      "--name-status",
+      "--no-renames",
+      "-z",
+      baselineTreeSha,
+      afterTreeSha,
+    ]),
+    runGit(repoRoot, [
+      "-c",
+      "core.quotePath=false",
+      "diff",
+      "--numstat",
+      "--no-renames",
+      "-z",
+      baselineTreeSha,
+      afterTreeSha,
+    ]),
+  ]);
+
+  if (!nameStatusResult.ok) {
+    throw new Error(
+      `git diff --name-status ${baselineTreeSha} ${afterTreeSha} failed: ${(nameStatusResult.stderr || nameStatusResult.stdout).trim()}`,
+    );
+  }
+  if (!numstatResult.ok) {
+    throw new Error(
+      `git diff --numstat ${baselineTreeSha} ${afterTreeSha} failed: ${(numstatResult.stderr || numstatResult.stdout).trim()}`,
+    );
+  }
+
+  const statusTokens = splitNul(nameStatusResult.stdout);
+  const statuses = new Map<string, string>();
+  const orderedPaths: string[] = [];
+  for (let i = 0; i + 1 < statusTokens.length; i += 2) {
+    const status = statusTokens[i];
+    const filePath = statusTokens[i + 1];
+    if (!statuses.has(filePath)) orderedPaths.push(filePath);
+    statuses.set(filePath, status);
+  }
+
+  const numstats = new Map<string, { added: number; removed: number; binary: boolean }>();
+  for (const entry of splitNul(numstatResult.stdout)) {
+    const firstTab = entry.indexOf("\t");
+    if (firstTab === -1) continue;
+    const secondTab = entry.indexOf("\t", firstTab + 1);
+    if (secondTab === -1) continue;
+    const addedRaw = entry.slice(0, firstTab);
+    const removedRaw = entry.slice(firstTab + 1, secondTab);
+    const filePath = entry.slice(secondTab + 1);
+    if (!filePath) continue;
+    if (!statuses.has(filePath)) orderedPaths.push(filePath);
+    const binary = addedRaw === "-" || removedRaw === "-";
+    numstats.set(filePath, {
+      added: binary ? 0 : parseNumstatCount(addedRaw),
+      removed: binary ? 0 : parseNumstatCount(removedRaw),
+      binary,
+    });
+  }
+
+  const files: FileDiffStat[] = [];
+  let totalAdded = 0;
+  let totalRemoved = 0;
+  for (const filePath of orderedPaths) {
+    const stat = numstats.get(filePath);
+    const added = stat?.added ?? 0;
+    const removed = stat?.removed ?? 0;
+    const entry: FileDiffStat = {
+      path: filePath,
+      status: statuses.get(filePath) ?? "M",
+      added,
+      removed,
+    };
+    if (stat?.binary) entry.binary = true;
+    files.push(entry);
+    totalAdded += added;
+    totalRemoved += removed;
+  }
+
+  return {
+    files,
+    totals: {
+      files: files.length,
+      added: totalAdded,
+      removed: totalRemoved,
+    },
+  };
+};
+
 /** The binary patch between two trees: the review artifact, and the only thing `git apply` can read. */
 export const diffTreeSnapshots = async (
   repoRoot: string,
@@ -1998,6 +2143,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
     baselineTreeSha,
     afterTreeSha: null,
     modifiedFiles: [],
+    diffStats: emptyDiffStats(),
     diff: "",
     diffTruncated: false,
     summary: "",
@@ -2019,6 +2165,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
     turns: 0,
     verifyExitCode: null,
     verifyTimedOut: false,
+    verification: null,
     sessionRotated: false,
     abortedFallback: false,
     cancelled: false,
@@ -2214,6 +2361,17 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         if (isRunCancelled(runId)) return cancelled();
         result.verifyExitCode = verification.code;
         result.verifyTimedOut = verification.timedOut;
+        const verifySummaryRaw = verification.output.trim();
+        const verifySummary =
+          verifySummaryRaw.length > 1_000 ? verifySummaryRaw.slice(-1_000) : verifySummaryRaw;
+        result.verification = {
+          command: options.verifyCommand,
+          exitCode: verification.code,
+          timedOut: verification.timedOut,
+          passed: verification.code === 0 && !verification.timedOut,
+          turns: result.turns,
+          ...(verifySummary ? { summary: verifySummary } : {}),
+        };
         verificationRan = true;
         if (verification.code === 0) break;
         // A verification the clock killed is terminal: another turn would spend the same timeout
@@ -2321,6 +2479,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       }
 
       result.modifiedFiles = await gitDiffNames(repoRoot, [], baselineTreeSha, afterTreeSha);
+      result.diffStats = await diffTreeStats(repoRoot, baselineTreeSha, afterTreeSha);
       const violations = secretViolations(
         writtenDuringRun.join("\0"),
         new Set(validateModifiedFiles(result.modifiedFiles, repoRoot).violations),
@@ -2463,6 +2622,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
       try {
         await restoreWorkingTreeSnapshot(repoRoot, baselineTreeSha, after);
         result.modifiedFiles = [];
+        result.diffStats = emptyDiffStats();
         result.diff = "";
         result.diffTruncated = false;
         result.changesKept = false;
@@ -2621,21 +2781,37 @@ const recordedAfterTree = (state: RunState | null): string | null => {
 
 /**
  * Discard reverts the checkout to the tree the run started from; cancel stops a live run and does
- * the same.
+ * the same; inspect performs a read-only check of the run's kept or active state.
  */
 export const manageWorktree = async (options: {
-  action: "discard" | "cancel";
+  action: "discard" | "cancel" | "inspect";
   cwd: string;
   /** The run handle hermes_dispatch reported (`agy-<runId>`). */
   runHandle?: string;
   /** The run that is itself calling this after finishing; its state file still says `running`. */
   activeRunId?: string;
-}): Promise<{ success: boolean; message: string; reverted?: string[] }> => {
+}): Promise<{
+  success: boolean;
+  message: string;
+  reverted?: string[];
+  runId?: string;
+  status?: RunState["status"] | null;
+  repoRoot?: string;
+  baselineTreeSha?: string | null;
+  afterTreeSha?: string | null;
+  diffStats?: DiffStats;
+  verification?: VerificationReceipt | null;
+  changesKept?: boolean;
+}> => {
   const handle = (options.runHandle ?? "").trim();
+  const match = handle.match(/^agy-([A-Za-z0-9_-]+)$/);
+  const fallbackRunId =
+    options.action === "inspect" && !handle && options.activeRunId && RUN_ID_PATTERN.test(options.activeRunId)
+      ? options.activeRunId
+      : null;
   // Anything that is not a run handle is a user branch: reverting the checkout for it would destroy
   // work this bridge never made.
-  const match = handle.match(/^agy-([A-Za-z0-9_-]+)$/);
-  if (!match) {
+  if (!match && !fallbackRunId) {
     return {
       success: false,
       message:
@@ -2644,10 +2820,10 @@ export const manageWorktree = async (options: {
     };
   }
 
-  const runId = match[1];
+  const runId = match ? match[1] : (fallbackRunId as string);
   const activeRun = readRunState(runId);
 
-  // Resolve and verify the target repository BEFORE cancelling or mutating anything.
+  // Resolve and verify the target repository BEFORE cancelling, inspecting, or mutating anything.
   const topLevel = await runGit(options.cwd, ["rev-parse", "--show-toplevel"]);
   if (!topLevel.ok) {
     return {
@@ -2660,7 +2836,62 @@ export const manageWorktree = async (options: {
   if (activeRun?.repoRoot && !samePath(activeRun.repoRoot, repoRoot)) {
     return {
       success: false,
-      message: `Refusing to ${options.action} '${handle}': run '${runId}' belongs to ${activeRun.repoRoot}, not ${repoRoot}.`,
+      message: `Refusing to ${options.action} '${handle || runId}': run '${runId}' belongs to ${activeRun.repoRoot}, not ${repoRoot}.`,
+    };
+  }
+
+  if (options.action === "inspect") {
+    if (!activeRun) {
+      return {
+        success: false,
+        runId,
+        status: null,
+        repoRoot,
+        baselineTreeSha: null,
+        afterTreeSha: null,
+        diffStats: emptyDiffStats(),
+        verification: null,
+        changesKept: false,
+        message: `No run record found for '${runId}' under ${repoRoot}.`,
+      };
+    }
+    const recordedResult =
+      activeRun.result && typeof activeRun.result === "object"
+        ? (activeRun.result as Record<string, unknown>)
+        : null;
+    const baselineTreeSha = activeRun.baselineTreeSha ?? null;
+    const afterTreeSha = recordedAfterTree(activeRun);
+    const recordedDiffStats =
+      recordedResult?.diffStats && typeof recordedResult.diffStats === "object"
+        ? (recordedResult.diffStats as DiffStats)
+        : null;
+    const diffStats =
+      recordedDiffStats ??
+      (baselineTreeSha && afterTreeSha
+        ? await diffTreeStats(repoRoot, baselineTreeSha, afterTreeSha)
+        : emptyDiffStats());
+    const verification =
+      recordedResult?.verification && typeof recordedResult.verification === "object"
+        ? (recordedResult.verification as VerificationReceipt)
+        : null;
+    const changesKept = recordedResult?.changesKept === true;
+    const verifyNote = verification
+      ? ` Verification: ${verification.timedOut ? "timed out" : verification.passed ? "passed" : "failed"}.`
+      : "";
+    return {
+      success: true,
+      runId,
+      status: activeRun.status,
+      repoRoot: activeRun.repoRoot ? path.resolve(activeRun.repoRoot) : repoRoot,
+      baselineTreeSha,
+      afterTreeSha,
+      diffStats,
+      verification,
+      changesKept,
+      message:
+        `Run '${runId}' is ${activeRun.status} in ${repoRoot}: ` +
+        `${diffStats.totals.files} file(s) (+${diffStats.totals.added} / -${diffStats.totals.removed}).` +
+        verifyNote,
     };
   }
 

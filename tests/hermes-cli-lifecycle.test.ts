@@ -674,6 +674,67 @@ test("a crashed run is still discardable, because its worker pid no longer answe
   assert.equal(fs.existsSync(path.join(repo, "crashed-write.ts")), false, "the crashed run's work is reverted");
 });
 
+test("inspect returns read-only state for kept runs and recomputes missing diffStats", async (t) => {
+  const runId = `inspect-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t);
+  t.after(() => clearRunState(runId));
+
+  const dispatched = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts to the repository root.",
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+  assert.equal(dispatched.success, true, dispatched.message);
+  assert.equal(dispatched.changesKept, true);
+  assert.equal(dispatched.diffStats?.totals.files, 1);
+
+  const inspected = await manageWorktree({ action: "inspect", cwd: repo, runHandle: `agy-${runId}` });
+  assert.equal(inspected.success, true, inspected.message);
+  assert.equal(inspected.runId, runId);
+  assert.equal(inspected.status, "completed");
+  assert.equal(inspected.baselineTreeSha, dispatched.baselineTreeSha);
+  assert.equal(inspected.afterTreeSha, dispatched.afterTreeSha);
+  assert.equal(inspected.changesKept, true);
+  assert.deepEqual(inspected.diffStats, dispatched.diffStats);
+  assert.equal(inspected.verification, null);
+  assert.ok(readRunState(runId), "inspect must leave the run state intact");
+
+  // Simulate an older run record written before diffStats existed: inspect recomputes it from trees.
+  const oldRunId = `inspect-old-${process.pid}-${Date.now().toString(36)}`;
+  t.after(() => clearRunState(oldRunId));
+  await writeRunState({
+    status: "completed",
+    runId: oldRunId,
+    sessionName: "old",
+    repoRoot: path.resolve(repo),
+    baselineTreeSha: dispatched.baselineTreeSha,
+    startedAt: Date.now() - 1000,
+    result: {
+      success: true,
+      afterTreeSha: dispatched.afterTreeSha,
+      changesKept: true,
+      verification: { command: "npm test", exitCode: 0, timedOut: false, passed: true, turns: 1 },
+    },
+  });
+  const recomputed = await manageWorktree({ action: "inspect", cwd: repo, activeRunId: oldRunId });
+  assert.equal(recomputed.success, true, recomputed.message);
+  assert.equal(recomputed.diffStats?.totals.files, 1);
+  assert.equal(recomputed.verification?.passed, true);
+  assert.match(recomputed.message, /Verification: passed\./);
+
+  // Wrong repoRoot is refused even for read-only inspect.
+  const { repo: otherRepo } = await makeRepo(t);
+  const wrongRepo = await manageWorktree({ action: "inspect", cwd: otherRepo, runHandle: `agy-${runId}` });
+  assert.equal(wrongRepo.success, false);
+  assert.match(wrongRepo.message, /Refusing to inspect/);
+
+  // Missing run record returns success: false cleanly.
+  const missing = await manageWorktree({ action: "inspect", cwd: repo, runHandle: "agy-does-not-exist" });
+  assert.equal(missing.success, false);
+  assert.match(missing.message, /No run record found/);
+});
+
 /**
  * 'close' waits for every holder of the child's stdout/stderr pipes, so a detached grandchild that
  * inherited them can keep it away forever. The exit event is the only proof the run itself is over.

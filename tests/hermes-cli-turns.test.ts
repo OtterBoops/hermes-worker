@@ -325,6 +325,13 @@ test("a failing verify command drives another turn and the run passes once it ho
   assert.equal(result.success, true, result.message);
   assert.equal(result.turns, 2, "the failed verification bought exactly one more turn");
   assert.equal(result.verifyExitCode, 0, "the last verification passed");
+  assert.equal(result.verification?.command, "node verify.mjs");
+  assert.equal(result.verification?.exitCode, 0);
+  assert.equal(result.verification?.timedOut, false);
+  assert.equal(result.verification?.passed, true);
+  assert.equal(result.verification?.turns, 2);
+  assert.match(result.verification?.summary ?? "", /verification ok/);
+  assert.equal(result.diffStats?.totals.files, result.modifiedFiles.length);
   assert.equal(result.changesKept, true);
   assert.equal(fs.readFileSync(path.join(repo, "out.txt"), "utf8"), "good\n");
 
@@ -387,6 +394,9 @@ test("a verification that never holds fails the dispatch and leaves the work in 
   assert.equal(result.success, false, "a command that never passed is not a successful dispatch");
   assert.equal(result.turns, 2, "the turn budget is the ceiling");
   assert.equal(result.verifyExitCode, 3);
+  assert.equal(result.verification?.passed, false);
+  assert.equal(result.verification?.exitCode, 3);
+  assert.equal(result.verification?.turns, 2);
   assert.match(result.message, /Verification `node verify\.mjs` exited 3 after 2 turn\(s\)/);
   // The checkout is the only copy of the work: it stays for the caller to inspect.
   assert.equal(result.changesKept, true);

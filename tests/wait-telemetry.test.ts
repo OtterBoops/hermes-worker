@@ -14,7 +14,13 @@ import {
   runStatePath,
   writeRunState,
 } from "../src/run-registry.js";
-import { recheckAbandoned, renderTelemetryTable, readTokens, type Telemetry } from "../src/wait.js";
+import {
+  buildDetailBlock,
+  recheckAbandoned,
+  renderTelemetryTable,
+  readTokens,
+  type Telemetry,
+} from "../src/wait.js";
 import {
   NOISY_RESULT_TOOLS,
   createStreamFormatter,
@@ -623,4 +629,41 @@ test("wait.js refuses a path-traversing run id", async () => {
   const output = await waitFor("../../evil");
   assert.notEqual(output.code, 0);
   assert.match(output.stderr, /invalid run id/);
+});
+
+test("buildDetailBlock renders diffStats and verification receipts without touching telemetry table", () => {
+  assert.deepEqual(buildDetailBlock({}), []);
+  assert.deepEqual(
+    buildDetailBlock({ diffStats: { files: [], totals: { files: 0, added: 0, removed: 0 } } }),
+    [],
+  );
+
+  const passed = buildDetailBlock({
+    diffStats: { files: [], totals: { files: 3, added: 42, removed: 7 } },
+    verification: { command: "npm test", exitCode: 0, timedOut: false, passed: true, turns: 1 },
+  });
+  assert.deepEqual(passed, [
+    "",
+    "[Hermes Result Detail]",
+    "- Diff Stats: 3 file(s) (+42 / -7)",
+    "- Verification: passed (npm test, exit 0)",
+  ]);
+
+  const failed = buildDetailBlock({
+    verification: { command: "pnpm build", exitCode: 2, timedOut: false, passed: false, turns: 2 },
+  });
+  assert.deepEqual(failed, [
+    "",
+    "[Hermes Result Detail]",
+    "- Verification: failed (pnpm build, exit 2)",
+  ]);
+
+  const timedOut = buildDetailBlock({
+    verification: { command: "node long.mjs", exitCode: null, timedOut: true, passed: false, turns: 1 },
+  });
+  assert.deepEqual(timedOut, [
+    "",
+    "[Hermes Result Detail]",
+    "- Verification: timed out (node long.mjs, exit unknown)",
+  ]);
 });

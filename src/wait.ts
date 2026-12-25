@@ -180,6 +180,8 @@ interface ResultShape {
   detached?: unknown;
   activeSubagents?: unknown;
   modifiedFiles?: unknown;
+  diffStats?: unknown;
+  verification?: unknown;
   pendingWrites?: unknown;
 }
 
@@ -394,7 +396,7 @@ const emitTelemetry = async (telemetry: Telemetry): Promise<void> => {
  * The detail block is optional by construction: a result with no warning, no files and no pending
  * writes must print nothing at all, because an empty header reads as a real, empty answer.
  */
-const buildDetailBlock = (result: ResultShape | null | undefined): string[] => {
+export const buildDetailBlock = (result: ResultShape | null | undefined): string[] => {
   const lines: string[] = [];
 
   const warning = asText(result?.warning);
@@ -415,6 +417,44 @@ const buildDetailBlock = (result: ResultShape | null | undefined): string[] => {
   if (files.length > 0) {
     // The count stays exact while the list is clipped: a giant change set must not flood the stream.
     lines.push(`- Files Changed: ${files.length} (${clipText(files.join(", "), 400)})`);
+  }
+
+  const diffStats =
+    result?.diffStats && typeof result.diffStats === "object"
+      ? (result.diffStats as { totals?: unknown })
+      : null;
+  const totals =
+    diffStats?.totals && typeof diffStats.totals === "object"
+      ? (diffStats.totals as { files?: unknown; added?: unknown; removed?: unknown })
+      : null;
+  if (totals && asNumber(totals.files) > 0) {
+    lines.push(
+      `- Diff Stats: ${asNumber(totals.files)} file(s) (+${asNumber(totals.added)} / -${asNumber(totals.removed)})`,
+    );
+  }
+
+  const verification =
+    result?.verification && typeof result.verification === "object"
+      ? (result.verification as {
+          command?: unknown;
+          exitCode?: unknown;
+          timedOut?: unknown;
+          passed?: unknown;
+        })
+      : null;
+  if (verification) {
+    const status =
+      verification.timedOut === true
+        ? "timed out"
+        : verification.passed === true
+          ? "passed"
+          : "failed";
+    const command = clipText(asText(verification.command) || "unknown", 200);
+    const code =
+      typeof verification.exitCode === "number" && Number.isFinite(verification.exitCode)
+        ? String(verification.exitCode)
+        : "unknown";
+    lines.push(`- Verification: ${status} (${command}, exit ${code})`);
   }
 
   const writes = Array.isArray(result?.pendingWrites) ? result.pendingWrites : [];

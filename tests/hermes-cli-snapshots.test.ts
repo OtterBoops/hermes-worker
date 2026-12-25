@@ -8,6 +8,7 @@ import {
   DEFAULT_MODEL,
   captureWorkingTreeSnapshot,
   diffTreeSnapshots,
+  diffTreeStats,
   dispatchHermesTask,
   resolveHooksDir,
   restoreWorkingTreeSnapshot,
@@ -272,6 +273,63 @@ test("an identical pair of trees diffs and restores to nothing", async (t) => {
   assert.equal(await diffTreeSnapshots(repo, "", baseline.treeSha), "", "a missing tree is no diff");
 });
 
+test("diffTreeStats reports added, modified, deleted, binary and space-in-path files", async (t) => {
+  const { repo } = await makeRepo(t);
+  fs.writeFileSync(path.join(repo, "mod.ts"), "line 1\nline 2\nline 3\n", "utf8");
+  fs.writeFileSync(path.join(repo, "del.ts"), "gone 1\ngone 2\n", "utf8");
+  await git(repo, ["add", "mod.ts", "del.ts"]);
+  await git(repo, ["commit", "-m", "seed files for diffTreeStats"]);
+
+  const baseline = await captureWorkingTreeSnapshot(repo);
+  assert.deepEqual(await diffTreeStats(repo, baseline.treeSha, baseline.treeSha), {
+    files: [],
+    totals: { files: 0, added: 0, removed: 0 },
+  });
+  assert.deepEqual(await diffTreeStats(repo, "", baseline.treeSha), {
+    files: [],
+    totals: { files: 0, added: 0, removed: 0 },
+  });
+
+  // Added, modified, deleted, binary, and a path with spaces.
+  fs.writeFileSync(path.join(repo, "added file.ts"), "a\nb\nc\n", "utf8");
+  fs.writeFileSync(path.join(repo, "mod.ts"), "line 1\nline 2 changed\nline 3\nline 4\n", "utf8");
+  fs.rmSync(path.join(repo, "del.ts"));
+  fs.writeFileSync(path.join(repo, "blob.bin"), Buffer.from([0x00, 0x01, 0xff, 0x00, 0x42]));
+  const after = await captureWorkingTreeSnapshot(repo);
+
+  const stats = await diffTreeStats(repo, baseline.treeSha, after.treeSha);
+  const byPath = new Map(stats.files.map((entry) => [entry.path, entry]));
+
+  assert.deepEqual(byPath.get("added file.ts"), {
+    path: "added file.ts",
+    status: "A",
+    added: 3,
+    removed: 0,
+  });
+  assert.deepEqual(byPath.get("mod.ts"), {
+    path: "mod.ts",
+    status: "M",
+    added: 2,
+    removed: 1,
+  });
+  assert.deepEqual(byPath.get("del.ts"), {
+    path: "del.ts",
+    status: "D",
+    added: 0,
+    removed: 2,
+  });
+  assert.deepEqual(byPath.get("blob.bin"), {
+    path: "blob.bin",
+    status: "A",
+    added: 0,
+    removed: 0,
+    binary: true,
+  });
+  assert.deepEqual(stats.totals, { files: 4, added: 5, removed: 3 });
+  assert.equal(Number.isNaN(stats.totals.added), false);
+  assert.equal(Number.isNaN(stats.totals.removed), false);
+});
+
 test("a binary change round-trips through the tree diff byte for byte", async (t) => {
   const { repo } = await makeRepo(t);
   const baseline = await captureWorkingTreeSnapshot(repo);
@@ -523,6 +581,7 @@ test("a secret written during the run is a violation that blocks the review", as
   );
   assert.match(result.message, /Security violation/);
   assert.equal(result.changesKept, false);
+  assert.deepEqual(result.diffStats, { files: [], totals: { files: 0, added: 0, removed: 0 } });
   // The tree-scoped revert still removes the tracked work the run did alongside the secret.
   assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false);
   // The secret is the thing the violation is about, and no snapshot tree can hold it: leaving it on

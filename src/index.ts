@@ -201,17 +201,19 @@ server.registerTool(
 server.registerTool(
   "hermes_worktree_action",
   {
-    title: "Revert or cancel a bridge run",
+    title: "Inspect, revert or cancel a bridge run",
     description:
       "Work with a run hermes_dispatch reported, identified by its run handle (runHandle, " +
-      "`agy-<runId>`). discard reverts the checkout to the tree the run started from: files the run " +
-      "added are deleted and files it modified or deleted are restored, scoped to that run's own " +
-      "changes so unrelated edits survive. cancel is the only action that interrupts a running " +
-      "dispatch: it kills the run's process tree, settles the run state so no waiter hangs, asks " +
-      "the Hermes Gateway to interrupt the run's session turn and waits for it to go idle, then " +
-      "reverts the checkout the same way.",
+      "`agy-<runId>`). inspect performs a read-only check of the run's kept or active state " +
+      "(status, tree SHAs, diffStats, verification receipt, changesKept) without mutating the " +
+      "checkout or state file. discard reverts the checkout to the tree the run started from: " +
+      "files the run added are deleted and files it modified or deleted are restored, scoped to " +
+      "that run's own changes so unrelated edits survive. cancel is the only action that interrupts " +
+      "a running dispatch: it kills the run's process tree, settles the run state so no waiter " +
+      "hangs, asks the Hermes Gateway to interrupt the run's session turn and waits for it to go " +
+      "idle, then reverts the checkout the same way.",
     inputSchema: {
-      action: z.enum(["discard", "cancel"]),
+      action: z.enum(["inspect", "discard", "cancel"]),
       cwd: z.string().describe("Repository root."),
       runHandle: z
         .string()
