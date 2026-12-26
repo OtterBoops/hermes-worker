@@ -127,6 +127,9 @@ always overrides). The active provider is auto-detected from the resumed session
   free-model naming patterns from docs or assumptions alone. Only add a provider probe after
   verifying it against a live response (or a captured sample). Unknown and unverified providers
   return `null` from `getQuotaProvider()` and fail open with no network calls and no fake metrics.
+- Credentials for the quota probes are read from the environment, then from `$HERMES_HOME/.env`:
+  `OPENCODE_GO_API_KEY` for `opencode-go` (the environment also accepts `OPENCODE_API_KEY`; the
+  `.env` fallback only reads `OPENCODE_GO_API_KEY`), and `OPENROUTER_API_KEY` for `openrouter`.
 - Free models (`-free` on `opencode-go`, `:free` or `openrouter/free` on `openrouter`) skip paid
   pace/spend gates.
 
