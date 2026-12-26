@@ -17,7 +17,7 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
 
 | Tool | Purpose |
 |---|---|
-| `hermes_dispatch` | Run a task on Hermes directly in the repository checkout Antigravity has open. Snapshots the working tree before and after the run and returns the diff of exactly what Hermes changed, the session id, tool summary, DeepSeek reasoning and any staged memory writes. Multi-turn via `conversationId`, `resumeSessionId`, `newSession` and `maxCompacts`; `verifyCommand` feeds a failing check back as the next turn's task. |
+| `hermes_dispatch` | Run a task on Hermes directly in the repository checkout Antigravity has open. Snapshots the working tree before and after the run and returns the diff of exactly what Hermes changed, the session id, tool summary, DeepSeek reasoning and any staged memory writes. Multi-turn via `conversationId`, `resumeSessionId`, `newSession` and `maxCompacts`; `verifyCommand` feeds a failing check back as the next turn's task; `readOnly` and `allowedPaths` constrain which files may be modified. |
 | `hermes_pending_writes` | `list` / `preview` / `diagnose` / `salvage` / `approve` / `reject` against Hermes' `write_approval` queue. |
 | `hermes_inspect_memory` | `MEMORY.md` / `USER.md` contents, entry counts and character usage, gate state, queue depth. |
 | `hermes_worktree_action` | `list` discovers recorded runs for a repository (`running`, `abandoned`, `completed`, `cancelled`) with their `runHandle`, status, `changesKept`, diff totals, verification status, and `waitCommand`; `inspect` returns read-only run state (`status`, tree SHAs, `diffStats`, `summary`, `verification`, `changesKept`) and optional isolated `diff` (`includeDiff`, `paths`); `discard` reverts the checkout to the tree the run started from, scoped to the run's own changes (or to selected `paths`, refreshing `afterTreeSha`/`diffStats` when other edits remain); `cancel` stops a live run's process tree, interrupts its Hermes Gateway turn and waits for the session to go idle, then reverts the same way. |
@@ -50,10 +50,11 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
 6. If the Go allowance is refused (quota exhausted), the dispatch fails closed: `success: false`,
    `modelFallback: true`, and a `warning` naming the fallback model. The run's changes are reverted,
    so Antigravity never sees fallback-model output presented as work from the pinned model.
-7. Modified files are checked against the guardrails. A violation reverts the run's own changes and
-   reports the paths; an empty run leaves the checkout as it was. Otherwise the changes stay in the
-   checkout, and `hermes_worktree_action action=discard runHandle=agy-<runId>` reverts exactly those
-   changes.
+7. Modified files are checked against the guardrails (and, when set, `readOnly` forbids any file
+   modification while `allowedPaths` restricts edits to matching repo-relative prefixes or globs).
+   A violation reverts the run's own changes and reports the offending paths in `violations`; an
+   empty run leaves the checkout as it was. Otherwise the changes stay in the checkout, and
+   `hermes_worktree_action action=discard runHandle=agy-<runId>` reverts exactly those changes.
 8. The conversation binding records the tree the turn ended on, so the next turn resumes against it.
    The same read reports the model that actually answered: Hermes falls back (429 from the pinned
    provider) without failing the run, so `model`, `provider` and `modelFallback` are returned and a
