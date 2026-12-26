@@ -872,6 +872,215 @@ test("list returns classified runs for the repository without requiring runHandl
   assert.match(badCwd.message, /not a git repository/);
 });
 
+test("inspect returns summary and on-demand isolated diff with optional paths", async (t) => {
+  const runId = `inspect-diff-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeRepo(t);
+  t.after(() => clearRunState(runId));
+
+  fs.writeFileSync(path.join(repo, "keep.ts"), "export const keep = 1;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "other.ts"), "export const other = 1;\n", "utf8");
+  await git(repo, ["add", "."]);
+  await git(repo, ["commit", "-m", "seed files for inspect diff"]);
+  const baselineTreeSha = (await captureWorkingTreeSnapshot(repo)).treeSha;
+
+  fs.writeFileSync(path.join(repo, "keep.ts"), "export const keep = 2;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "other.ts"), "export const other = 2;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "added.ts"), "export const added = 1;\n", "utf8");
+  const afterTreeSha = (await captureWorkingTreeSnapshot(repo)).treeSha;
+
+  // Post-run user edit in the working tree must NOT appear in the isolated baseline..after diff.
+  fs.writeFileSync(path.join(repo, "user-edit.ts"), "export const user = true;\n", "utf8");
+
+  await writeRunState({
+    status: "completed",
+    runId,
+    sessionName: "inspect-diff",
+    repoRoot: path.resolve(repo),
+    baselineTreeSha,
+    startedAt: Date.now() - 500,
+    result: {
+      success: true,
+      afterTreeSha,
+      changesKept: true,
+      summary: "Updated keep.ts, other.ts, and added added.ts.",
+    },
+  });
+
+  // Default inspect returns summary but omits diff body.
+  const compact = await manageWorktree({ action: "inspect", cwd: repo, runHandle: `agy-${runId}` });
+  assert.equal(compact.success, true, compact.message);
+  assert.equal(compact.summary, "Updated keep.ts, other.ts, and added added.ts.");
+  assert.equal(compact.diff, undefined);
+  assert.equal(compact.diffStats?.totals.files, 3);
+
+  // includeDiff: true returns full isolated baseline..after diff.
+  const full = await manageWorktree({
+    action: "inspect",
+    cwd: repo,
+    runHandle: `agy-${runId}`,
+    includeDiff: true,
+  });
+  assert.equal(full.success, true, full.message);
+  assert.equal(full.summary, "Updated keep.ts, other.ts, and added added.ts.");
+  assert.equal(full.diffTruncated, false);
+  assert.match(full.diff ?? "", /^diff --git a\/keep\.ts b\/keep\.ts$/m);
+  assert.match(full.diff ?? "", /^diff --git a\/other\.ts b\/other\.ts$/m);
+  assert.match(full.diff ?? "", /^diff --git a\/added\.ts b\/added\.ts$/m);
+  assert.doesNotMatch(full.diff ?? "", /user-edit\.ts/, "post-run user edits stay outside the isolated patch");
+
+  // includeDiff: true + paths returns only the requested files' diff.
+  const scoped = await manageWorktree({
+    action: "inspect",
+    cwd: repo,
+    runHandle: `agy-${runId}`,
+    includeDiff: true,
+    paths: ["keep.ts", "added.ts"],
+  });
+  assert.equal(scoped.success, true, scoped.message);
+  assert.match(scoped.diff ?? "", /^diff --git a\/keep\.ts b\/keep\.ts$/m);
+  assert.match(scoped.diff ?? "", /^diff --git a\/added\.ts b\/added\.ts$/m);
+  assert.doesNotMatch(scoped.diff ?? "", /other\.ts/);
+
+  // Escaping path is refused.
+  const escaped = await manageWorktree({
+    action: "inspect",
+    cwd: repo,
+    runHandle: `agy-${runId}`,
+    includeDiff: true,
+    paths: ["../outside.ts"],
+  });
+  assert.equal(escaped.success, false);
+  assert.match(escaped.message, /Refusing to inspect invalid path/);
+});
+
+test("discard with paths surgically reverts selected files and refreshes retained run state", async (t) => {
+  const runId = `partial-discard-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeRepo(t);
+  t.after(() => clearRunState(runId));
+
+  fs.writeFileSync(path.join(repo, "good.ts"), "export const good = 1;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "bad.ts"), "export const bad = 1;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "user.ts"), "export const user = 1;\n", "utf8");
+  await git(repo, ["add", "."]);
+  await git(repo, ["commit", "-m", "seed files for partial discard"]);
+  const baselineTreeSha = (await captureWorkingTreeSnapshot(repo)).treeSha;
+
+  fs.writeFileSync(path.join(repo, "good.ts"), "export const good = 2;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "bad.ts"), "export const bad = 2;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "bad-added.ts"), "export const badAdded = 1;\n", "utf8");
+  const afterTreeSha = (await captureWorkingTreeSnapshot(repo)).treeSha;
+
+  // User edits an unrelated file after the run finishes: must survive and must NOT leak into afterTreeSha.
+  fs.writeFileSync(path.join(repo, "user.ts"), "export const user = 99;\n", "utf8");
+
+  await writeRunState({
+    status: "completed",
+    runId,
+    sessionName: "partial-discard",
+    repoRoot: path.resolve(repo),
+    baselineTreeSha,
+    startedAt: Date.now() - 500,
+    result: {
+      success: true,
+      afterTreeSha,
+      changesKept: true,
+      summary: "Edited good.ts, bad.ts and added bad-added.ts.",
+    },
+  });
+
+  // Guardrails: empty paths, escaping paths, and paths on cancel are refused.
+  const emptyPaths = await manageWorktree({
+    action: "discard",
+    cwd: repo,
+    runHandle: `agy-${runId}`,
+    paths: [],
+  });
+  assert.equal(emptyPaths.success, false);
+  assert.match(emptyPaths.message, /empty paths list/);
+
+  const escapingPath = await manageWorktree({
+    action: "discard",
+    cwd: repo,
+    runHandle: `agy-${runId}`,
+    paths: ["../outside.ts"],
+  });
+  assert.equal(escapingPath.success, false);
+  assert.match(escapingPath.message, /Refusing to discard invalid path/);
+
+  const cancelWithPaths = await manageWorktree({
+    action: "cancel",
+    cwd: repo,
+    runHandle: `agy-${runId}`,
+    paths: ["bad.ts"],
+  });
+  assert.equal(cancelWithPaths.success, false);
+  assert.match(cancelWithPaths.message, /Refusing to cancel with paths/);
+
+  // Discarding a file the run never touched reverts nothing and retains the run state.
+  const noMatch = await manageWorktree({
+    action: "discard",
+    cwd: repo,
+    runHandle: `agy-${runId}`,
+    paths: ["user.ts"],
+  });
+  assert.equal(noMatch.success, true, noMatch.message);
+  assert.deepEqual(noMatch.reverted, []);
+  assert.equal(noMatch.changesKept, true);
+  assert.equal(noMatch.diffStats?.totals.files, 3);
+  assert.equal(fs.readFileSync(path.join(repo, "user.ts"), "utf8"), "export const user = 99;\n");
+
+  // Surgically discard bad.ts and bad-added.ts while keeping good.ts.
+  const partial = await manageWorktree({
+    action: "discard",
+    cwd: repo,
+    runHandle: `agy-${runId}`,
+    paths: ["bad.ts", "bad-added.ts"],
+  });
+  assert.equal(partial.success, true, partial.message);
+  assert.deepEqual([...(partial.reverted ?? [])].sort(), ["bad-added.ts", "bad.ts"]);
+  assert.equal(partial.changesKept, true);
+  assert.notEqual(partial.afterTreeSha, afterTreeSha);
+  assert.notEqual(partial.afterTreeSha, baselineTreeSha);
+  assert.deepEqual(
+    partial.diffStats?.files.map((file) => file.path),
+    ["good.ts"],
+    "diffStats must refresh to only the remaining run edit and exclude post-run user edits",
+  );
+  assert.equal(fs.readFileSync(path.join(repo, "bad.ts"), "utf8"), "export const bad = 1;\n");
+  assert.equal(fs.existsSync(path.join(repo, "bad-added.ts")), false);
+  assert.equal(fs.readFileSync(path.join(repo, "good.ts"), "utf8"), "export const good = 2;\n");
+  assert.equal(fs.readFileSync(path.join(repo, "user.ts"), "utf8"), "export const user = 99;\n");
+
+  // Retained run state reflects the refreshed afterTreeSha / diffStats, and inspect sees only good.ts.
+  const inspected = await manageWorktree({
+    action: "inspect",
+    cwd: repo,
+    runHandle: `agy-${runId}`,
+    includeDiff: true,
+  });
+  assert.equal(inspected.success, true, inspected.message);
+  assert.equal(inspected.afterTreeSha, partial.afterTreeSha);
+  assert.equal(inspected.diffStats?.totals.files, 1);
+  assert.match(inspected.diff ?? "", /^diff --git a\/good\.ts b\/good\.ts$/m);
+  assert.doesNotMatch(inspected.diff ?? "", /bad\.ts|bad-added\.ts|user\.ts/);
+
+  // Discarding the last remaining file via paths clears the run state cleanly.
+  const finalDiscard = await manageWorktree({
+    action: "discard",
+    cwd: repo,
+    runHandle: `agy-${runId}`,
+    paths: ["good.ts"],
+  });
+  assert.equal(finalDiscard.success, true, finalDiscard.message);
+  assert.deepEqual(finalDiscard.reverted, ["good.ts"]);
+  assert.equal(finalDiscard.changesKept, false);
+  assert.equal(finalDiscard.afterTreeSha, baselineTreeSha);
+  assert.equal(finalDiscard.diffStats?.totals.files, 0);
+  assert.equal(fs.readFileSync(path.join(repo, "good.ts"), "utf8"), "export const good = 1;\n");
+  assert.equal(fs.readFileSync(path.join(repo, "user.ts"), "utf8"), "export const user = 99;\n");
+  assert.equal(readRunState(runId), null, "run state is cleared once all run edits are discarded");
+});
+
 /**
  * 'close' waits for every holder of the child's stdout/stderr pipes, so a detached grandchild that
  * inherited them can keep it away forever. The exit event is the only proof the run itself is over.

@@ -1474,6 +1474,15 @@ const fingerprintBlockedPaths = (repoRoot: string, paths: Iterable<string>): Map
   return fingerprints;
 };
 
+const matchesScopedPaths = (posix: string, scopedPaths: readonly string[] | undefined): boolean => {
+  if (scopedPaths === undefined) return true;
+  const candidate = isWindows ? posix.toLowerCase() : posix;
+  return scopedPaths.some((scopePath) => {
+    const target = isWindows ? scopePath.toLowerCase() : scopePath;
+    return candidate === target || candidate.startsWith(`${target}/`);
+  });
+};
+
 /**
  * Removes blocked paths the run created: its pre-run fingerprint map tells a path that was absent
  * then (the run's to delete) from one the caller already had (bytes in no snapshot, so reported).
@@ -1481,6 +1490,7 @@ const fingerprintBlockedPaths = (repoRoot: string, paths: Iterable<string>): Map
 const sweepCreatedBlockedPaths = async (
   repoRoot: string,
   blockedBefore: Record<string, string> | undefined,
+  scopedPaths?: readonly string[],
 ): Promise<{ deleted: string[]; unrestorable: string[] }> => {
   const deleted: string[] = [];
   const unrestorable: string[] = [];
@@ -1489,6 +1499,7 @@ const sweepCreatedBlockedPaths = async (
   const candidates = new Set([...Object.keys(blockedBefore), ...listed]);
   for (const posix of candidates) {
     if (!isBlockedRelativePath(posix)) continue;
+    if (!matchesScopedPaths(posix, scopedPaths)) continue;
     const absolute = path.resolve(repoRoot, posix);
     if (!isInsidePath(repoRoot, absolute)) continue;
     const now = pathFingerprint(absolute);
@@ -1543,6 +1554,38 @@ const chunked = <T>(items: T[], size: number): T[][] => {
 
 /** `:(literal)` so a path holding `*`, `?` or `[` is a name and never a pattern. */
 const literalPaths = (files: string[]): string[] => files.map((file) => `:(literal)${file}`);
+
+/**
+ * Normalizes optional caller-supplied pathspecs to deduplicated repo-relative POSIX paths,
+ * rejecting empty/root entries and any path that escapes `repoRoot`.
+ */
+const normalizeScopePaths = (
+  repoRoot: string,
+  paths: readonly string[] | undefined,
+): { scoped: false } | { scoped: true; paths: string[]; invalid?: string } => {
+  if (paths === undefined) return { scoped: false };
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of paths) {
+    if (typeof raw !== "string" || raw.trim() === "") {
+      return { scoped: true, paths: [], invalid: String(raw) };
+    }
+    const slashNormalized = raw.replace(/\\/g, "/");
+    const resolved = path.resolve(repoRoot, slashNormalized);
+    if (!isInsidePath(repoRoot, resolved) || samePath(repoRoot, resolved)) {
+      return { scoped: true, paths: [], invalid: raw };
+    }
+    const relative = path.relative(repoRoot, resolved).replace(/\\/g, "/");
+    if (!relative || relative === "." || relative.startsWith("../")) {
+      return { scoped: true, paths: [], invalid: raw };
+    }
+    if (!seen.has(relative)) {
+      seen.add(relative);
+      normalized.push(relative);
+    }
+  }
+  return { scoped: true, paths: normalized };
+};
 
 export interface TreeSnapshot {
   treeSha: string;
@@ -1600,8 +1643,39 @@ const gitDiffNames = async (
   filter: string[],
   from: string,
   to: string,
+  paths?: readonly string[],
 ): Promise<string[]> => {
   if (!from || !to || from === to) return [];
+  if (paths !== undefined) {
+    if (paths.length === 0) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const batch of chunked([...paths], MAX_PATHSPEC_ARGS)) {
+      const result = await runGit(repoRoot, [
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        ...filter,
+        "--name-only",
+        "--no-renames",
+        "-z",
+        from,
+        to,
+        "--",
+        ...literalPaths(batch),
+      ]);
+      if (!result.ok) {
+        throw new Error(`git diff --name-only ${from} ${to} failed: ${(result.stderr || result.stdout).trim()}`);
+      }
+      for (const name of splitNul(result.stdout)) {
+        if (!seen.has(name)) {
+          seen.add(name);
+          out.push(name);
+        }
+      }
+    }
+    return out;
+  }
   const result = await runGit(repoRoot, [
     "-c",
     "core.quotePath=false",
@@ -1740,8 +1814,35 @@ export const diffTreeSnapshots = async (
   repoRoot: string,
   baselineTreeSha: string,
   afterTreeSha: string,
+  paths?: readonly string[],
 ): Promise<string> => {
   if (!baselineTreeSha || !afterTreeSha || baselineTreeSha === afterTreeSha) return "";
+  const scope = normalizeScopePaths(repoRoot, paths);
+  if (scope.scoped) {
+    if (scope.invalid !== undefined) {
+      throw new Error(`Invalid path outside repository: '${scope.invalid}'`);
+    }
+    if (scope.paths.length === 0) return "";
+    const chunks: string[] = [];
+    for (const batch of chunked(scope.paths, MAX_PATHSPEC_ARGS)) {
+      const result = await runGit(repoRoot, [
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--binary",
+        "--no-renames",
+        baselineTreeSha,
+        afterTreeSha,
+        "--",
+        ...literalPaths(batch),
+      ]);
+      if (!result.ok) {
+        throw new Error(`git diff ${baselineTreeSha} ${afterTreeSha} failed: ${(result.stderr || result.stdout).trim()}`);
+      }
+      if (result.stdout) chunks.push(result.stdout);
+    }
+    return chunks.join("");
+  }
   const result = await runGit(repoRoot, [
     "-c",
     "core.quotePath=false",
@@ -1758,22 +1859,69 @@ export const diffTreeSnapshots = async (
 };
 
 /**
- * Puts the checkout back to `baselineTreeSha` for everything `afterTreeSha` changed: files the run
- * added are deleted, files it modified or deleted are restored from the baseline tree. Scoped to
- * the run's own change set, so an edit the user makes while the run is going survives a rollback.
- * Writing the restore through a throwaway index also means the caller's staged work is untouched.
+ * Rebuilds a tree snapshot by resetting only `paths` back to `baselineTreeSha` inside a throwaway
+ * index, leaving every other path in `afterTreeSha` untouched and never pulling post-run user edits
+ * from the working tree into the snapshot.
+ */
+const resetTreeSnapshotPaths = async (
+  repoRoot: string,
+  afterTreeSha: string,
+  baselineTreeSha: string,
+  paths: readonly string[],
+): Promise<string> => {
+  if (paths.length === 0 || afterTreeSha === baselineTreeSha) return afterTreeSha;
+  const indexFile = tempIndexPath("partial-reset");
+  const env = tempIndexEnv(indexFile);
+  try {
+    const loaded = await runGit(repoRoot, ["read-tree", afterTreeSha], { env });
+    if (!loaded.ok) {
+      throw new Error(`git read-tree ${afterTreeSha} failed: ${(loaded.stderr || loaded.stdout).trim()}`);
+    }
+    for (const batch of chunked([...paths], MAX_PATHSPEC_ARGS)) {
+      const reset = await runGit(repoRoot, ["reset", "-q", baselineTreeSha, "--", ...literalPaths(batch)], { env });
+      if (!reset.ok) {
+        throw new Error(
+          `resetting ${batch.length} path(s) to ${baselineTreeSha} failed: ${(reset.stderr || reset.stdout).trim()}`,
+        );
+      }
+    }
+    const written = await runGit(repoRoot, ["write-tree"], { env });
+    if (!written.ok) {
+      throw new Error(`git write-tree failed after partial discard: ${(written.stderr || written.stdout).trim()}`);
+    }
+    return written.stdout.trim();
+  } finally {
+    await fsp.rm(indexFile, { force: true }).catch(() => undefined);
+  }
+};
+
+/**
+ * Puts the checkout back to `baselineTreeSha` for everything `afterTreeSha` changed (or only the
+ * subset matching `paths` when provided): files the run added are deleted, files it modified or
+ * deleted are restored from the baseline tree. Scoped to the run's own change set, so an edit the
+ * user makes while the run is going survives a rollback. Writing the restore through a throwaway
+ * index also means the caller's staged work is untouched.
  */
 export const restoreWorkingTreeSnapshot = async (
   repoRoot: string,
   baselineTreeSha: string,
   afterTreeSha: string,
+  paths?: readonly string[],
 ): Promise<{ restored: string[]; deleted: string[] }> => {
   if (!baselineTreeSha || !afterTreeSha || baselineTreeSha === afterTreeSha) {
     return { restored: [], deleted: [] };
   }
-  const added = await gitDiffNames(repoRoot, ["--diff-filter=A"], baselineTreeSha, afterTreeSha);
+  const scope = normalizeScopePaths(repoRoot, paths);
+  if (scope.scoped) {
+    if (scope.invalid !== undefined) {
+      throw new Error(`Invalid path outside repository: '${scope.invalid}'`);
+    }
+    if (scope.paths.length === 0) return { restored: [], deleted: [] };
+  }
+  const scopedPaths = scope.scoped ? scope.paths : undefined;
+  const added = await gitDiffNames(repoRoot, ["--diff-filter=A"], baselineTreeSha, afterTreeSha, scopedPaths);
   // T is a kind change (file <-> link): nothing in MD names it, and the revert would drop it.
-  const changed = await gitDiffNames(repoRoot, ["--diff-filter=MDT"], baselineTreeSha, afterTreeSha);
+  const changed = await gitDiffNames(repoRoot, ["--diff-filter=MDT"], baselineTreeSha, afterTreeSha, scopedPaths);
 
   const deleted: string[] = [];
   // Deepest first: a file created inside a directory the baseline holds as a file would otherwise
@@ -2901,6 +3049,10 @@ export const manageWorktree = async (options: {
   includeCompleted?: boolean;
   /** The run that is itself calling this after finishing; its state file still says `running`. */
   activeRunId?: string;
+  /** For inspect: include the isolated `baselineTreeSha..afterTreeSha` patch. */
+  includeDiff?: boolean;
+  /** Optional repo-relative literal paths to scope `inspect` diff or `discard` revert. */
+  paths?: string[];
 }): Promise<{
   success: boolean;
   message: string;
@@ -2911,6 +3063,9 @@ export const manageWorktree = async (options: {
   baselineTreeSha?: string | null;
   afterTreeSha?: string | null;
   diffStats?: DiffStats;
+  diff?: string;
+  diffTruncated?: boolean;
+  summary?: string | null;
   verification?: VerificationReceipt | null;
   changesKept?: boolean;
   runs?: WorktreeRunSummary[];
@@ -2976,6 +3131,28 @@ export const manageWorktree = async (options: {
     };
   }
 
+  const scope = normalizeScopePaths(repoRoot, options.paths);
+  if (options.action === "cancel" && scope.scoped) {
+    return {
+      success: false,
+      message: "Refusing to cancel with paths: cancel always reverts the entire run.",
+    };
+  }
+  if (scope.scoped && scope.invalid !== undefined) {
+    return {
+      success: false,
+      message: `Refusing to ${options.action} invalid path '${scope.invalid}': paths must stay inside ${repoRoot}.`,
+    };
+  }
+  if (options.action === "discard" && scope.scoped && scope.paths.length === 0) {
+    return {
+      success: false,
+      message:
+        "Refusing to discard with an empty paths list: pass at least one path or omit paths to discard the entire run.",
+    };
+  }
+  const scopedPaths = scope.scoped ? scope.paths : undefined;
+
   if (options.action === "inspect") {
     if (!activeRun) {
       return {
@@ -2986,6 +3163,7 @@ export const manageWorktree = async (options: {
         baselineTreeSha: null,
         afterTreeSha: null,
         diffStats: emptyDiffStats(),
+        summary: null,
         verification: null,
         changesKept: false,
         message: `No run record found for '${runId}' under ${repoRoot}.`,
@@ -3006,11 +3184,26 @@ export const manageWorktree = async (options: {
       (baselineTreeSha && afterTreeSha
         ? await diffTreeStats(repoRoot, baselineTreeSha, afterTreeSha)
         : emptyDiffStats());
+    const summary = typeof recordedResult?.summary === "string" ? recordedResult.summary : null;
     const verification =
       recordedResult?.verification && typeof recordedResult.verification === "object"
         ? (recordedResult.verification as VerificationReceipt)
         : null;
     const changesKept = recordedResult?.changesKept === true;
+    let diff: string | undefined;
+    let diffTruncated: boolean | undefined;
+    if (options.includeDiff) {
+      let rawDiff =
+        baselineTreeSha && afterTreeSha
+          ? await diffTreeSnapshots(repoRoot, baselineTreeSha, afterTreeSha, scopedPaths)
+          : "";
+      diffTruncated = false;
+      if (rawDiff.length > MAX_DIFF_CHARS) {
+        rawDiff = `${rawDiff.slice(0, MAX_DIFF_CHARS)}\n\n[diff truncated at ${MAX_DIFF_CHARS} chars]`;
+        diffTruncated = true;
+      }
+      diff = rawDiff;
+    }
     const verifyNote = verification
       ? ` Verification: ${verification.timedOut ? "timed out" : verification.passed ? "passed" : "failed"}.`
       : "";
@@ -3022,6 +3215,8 @@ export const manageWorktree = async (options: {
       baselineTreeSha,
       afterTreeSha,
       diffStats,
+      ...(options.includeDiff ? { diff, diffTruncated } : {}),
+      summary,
       verification,
       changesKept,
       message:
@@ -3114,18 +3309,99 @@ export const manageWorktree = async (options: {
     if (typeof activeRun?.childPid === "number") await stopChildProcess(activeRun.childPid);
     const afterTreeSha = recordedAfterTree(activeRun) ?? (await captureWorkingTreeSnapshot(repoRoot)).treeSha;
 
+    let restored: { restored: string[]; deleted: string[] };
     let reverted: string[];
     let blockedUnrestorable: string[] = [];
     try {
-      const restored = await restoreWorkingTreeSnapshot(repoRoot, baselineTreeSha, afterTreeSha);
+      restored = await restoreWorkingTreeSnapshot(repoRoot, baselineTreeSha, afterTreeSha, scopedPaths);
       reverted = [...restored.deleted, ...restored.restored];
-      const swept = await sweepCreatedBlockedPaths(repoRoot, activeRun?.blockedBefore);
+      const swept = await sweepCreatedBlockedPaths(repoRoot, activeRun?.blockedBefore, scopedPaths);
       reverted.push(...swept.deleted);
       blockedUnrestorable = swept.unrestorable;
     } catch (error) {
       return {
         success: false,
         message: `Could not revert run '${runId}' in ${repoRoot}: ${errorMessage(error)}`,
+      };
+    }
+
+    const blockedNote = blockedUnrestorable.length > 0
+      ? ` Blocked paths the revert could not restore: ${blockedUnrestorable.join(", ")}.`
+      : "";
+
+    if (options.action === "discard" && scopedPaths !== undefined) {
+      let nextAfterTreeSha = afterTreeSha;
+      if (restored.deleted.length > 0 || restored.restored.length > 0) {
+        try {
+          nextAfterTreeSha = await resetTreeSnapshotPaths(
+            repoRoot,
+            afterTreeSha,
+            baselineTreeSha,
+            [...restored.deleted, ...restored.restored],
+          );
+        } catch (error) {
+          return {
+            success: false,
+            reverted,
+            message: `Reverted ${reverted.length} file(s) for run '${runId}', but could not refresh snapshot state: ${errorMessage(error)}`,
+          };
+        }
+      }
+      const nextDiffStats = await diffTreeStats(repoRoot, baselineTreeSha, nextAfterTreeSha);
+      const hasRemainingChanges = nextAfterTreeSha !== baselineTreeSha;
+
+      if (hasRemainingChanges) {
+        const latest = readRunState(runId) ?? activeRun;
+        if (latest) {
+          const prevResult =
+            latest.result && typeof latest.result === "object"
+              ? { ...(latest.result as Record<string, unknown>) }
+              : {};
+          delete prevResult.diff;
+          delete prevResult.diffTruncated;
+          await writeRunState({
+            ...latest,
+            result: {
+              ...prevResult,
+              afterTreeSha: nextAfterTreeSha,
+              diffStats: nextDiffStats,
+              modifiedFiles: nextDiffStats.files.map((file) => file.path),
+            },
+          }).catch(() => undefined);
+        }
+        return {
+          success: true,
+          runId,
+          reverted,
+          baselineTreeSha,
+          afterTreeSha: nextAfterTreeSha,
+          diffStats: nextDiffStats,
+          changesKept: true,
+          message:
+            (reverted.length === 0
+              ? `No matching changes to discard in run '${runId}': ${nextDiffStats.totals.files} file(s) remain.`
+              : `Partially discarded run '${runId}': reverted ${reverted.length} file(s) in ${repoRoot}; ${nextDiffStats.totals.files} file(s) remain.`) +
+            blockedNote,
+        };
+      }
+
+      if (activeRun?.conversationId) {
+        await clearConversationSession(activeRun.conversationId, repoRoot).catch(() => undefined);
+      }
+      await clearRunState(runId).catch(() => undefined);
+      return {
+        success: true,
+        runId,
+        reverted,
+        baselineTreeSha,
+        afterTreeSha: baselineTreeSha,
+        diffStats: nextDiffStats,
+        changesKept: false,
+        message:
+          (reverted.length === 0
+            ? `Discarded run '${runId}'; ${repoRoot} already matched the tree the run started from.`
+            : `Discarded run '${runId}': reverted ${reverted.length} file(s) in ${repoRoot}.`) +
+          blockedNote,
       };
     }
 
@@ -3155,9 +3431,6 @@ export const manageWorktree = async (options: {
     // What was killed is part of the verdict: a cancel that found nothing is a different answer.
     const killed = options.action === "cancel" && killedChildren > 0
       ? ` Killed ${killedChildren} child process tree(s).`
-      : "";
-    const blockedNote = blockedUnrestorable.length > 0
-      ? ` Blocked paths the revert could not restore: ${blockedUnrestorable.join(", ")}.`
       : "";
     const interrupted = cancelInterrupt?.interrupted ? ` Interrupted Gateway session ${cancelSessionId}.` : "";
     return {

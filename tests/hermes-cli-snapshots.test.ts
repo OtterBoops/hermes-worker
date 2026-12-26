@@ -903,3 +903,62 @@ test("allowedPaths reverts out-of-scope edits and keeps in-scope edits", async (
   assert.equal(passed.changesKept, true);
   assert.equal(fs.readFileSync(path.join(repo, "src", "feature.ts"), "utf8"), "export const ok = true;\n");
 });
+
+test("diffTreeSnapshots and restoreWorkingTreeSnapshot accept optional literal pathspecs", async (t) => {
+  const { repo } = await makeRepo(t);
+  fs.writeFileSync(path.join(repo, "keep.ts"), "export const keep = 1;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "revert.ts"), "export const revert = 1;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "a[1].ts"), "export const lit = 1;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "a1.ts"), "export const other = 1;\n", "utf8");
+  await git(repo, ["add", "."]);
+  await git(repo, ["commit", "-m", "seed files for scoped snapshot helpers"]);
+
+  const baseline = await captureWorkingTreeSnapshot(repo);
+
+  fs.writeFileSync(path.join(repo, "keep.ts"), "export const keep = 2;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "revert.ts"), "export const revert = 2;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "a[1].ts"), "export const lit = 2;\n", "utf8");
+  fs.writeFileSync(path.join(repo, "a1.ts"), "export const other = 2;\n", "utf8");
+  fs.mkdirSync(path.join(repo, "nested"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "nested", "added.ts"), "export const added = 1;\n", "utf8");
+  const after = await captureWorkingTreeSnapshot(repo);
+
+  // Scoped diff with literal pathspec must match `a[1].ts` literally and never treat `[1]` as a glob.
+  const literalDiff = await diffTreeSnapshots(repo, baseline.treeSha, after.treeSha, ["a[1].ts"]);
+  assert.match(literalDiff, /^diff --git a\/a\[1\]\.ts b\/a\[1\]\.ts$/m);
+  assert.doesNotMatch(literalDiff, /a1\.ts/);
+  assert.doesNotMatch(literalDiff, /keep\.ts/);
+
+  // Directory pathspec scopes to entries beneath it; empty array returns empty diff.
+  const dirDiff = await diffTreeSnapshots(repo, baseline.treeSha, after.treeSha, ["nested"]);
+  assert.match(dirDiff, /^diff --git a\/nested\/added\.ts b\/nested\/added\.ts$/m);
+  assert.doesNotMatch(dirDiff, /revert\.ts/);
+  assert.equal(await diffTreeSnapshots(repo, baseline.treeSha, after.treeSha, []), "");
+
+  // Reject escaping paths.
+  await assert.rejects(
+    () => diffTreeSnapshots(repo, baseline.treeSha, after.treeSha, ["../escape.ts"]),
+    /Invalid path outside repository/,
+  );
+
+  // Surgically restore only `revert.ts`, `a[1].ts`, and `nested/added.ts`.
+  const restored = await restoreWorkingTreeSnapshot(repo, baseline.treeSha, after.treeSha, [
+    "revert.ts",
+    "a[1].ts",
+    "nested/added.ts",
+    "README.md", // untouched by the run: must be ignored
+  ]);
+  assert.deepEqual(restored.deleted, ["nested/added.ts"]);
+  assert.deepEqual(restored.restored.sort(), ["a[1].ts", "revert.ts"]);
+  assert.equal(fs.readFileSync(path.join(repo, "revert.ts"), "utf8"), "export const revert = 1;\n");
+  assert.equal(fs.readFileSync(path.join(repo, "a[1].ts"), "utf8"), "export const lit = 1;\n");
+  assert.equal(fs.existsSync(path.join(repo, "nested")), false, "empty directory created by run is cleaned up");
+  assert.equal(fs.readFileSync(path.join(repo, "keep.ts"), "utf8"), "export const keep = 2;\n");
+  assert.equal(fs.readFileSync(path.join(repo, "a1.ts"), "utf8"), "export const other = 2;\n");
+
+  // Empty array restores nothing.
+  assert.deepEqual(await restoreWorkingTreeSnapshot(repo, baseline.treeSha, after.treeSha, []), {
+    restored: [],
+    deleted: [],
+  });
+});
