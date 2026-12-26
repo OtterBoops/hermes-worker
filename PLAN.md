@@ -45,7 +45,7 @@ Paths are resolved at runtime in `src/hermes-paths.ts`; no host-specific absolut
 2. **Why `--query-file <path> --format stream-json` and `--source gui` Are Required**:
    - `--format stream-json` routes `hermes chat` through the persistent local Hermes Gateway daemon, so Hermes Desktop streams the turn live and background review work is not killed when the CLI client exits.
    - `--query-file <path>` avoids Windows `cmd.exe`/PowerShell argument quoting bugs on multi-line prompts.
-   - The gateway only admits its own surface labels (`cli`, `tui`, `gui`, `acp`, `tool`, `oneshot`). `--source antigravity` is refused; `hermes-worker` passes `--source gui` (`gui` maps to the `desktop` platform so dispatches appear under the Desktop umbrella). `--source tool` is avoided because it hides sessions from Desktop.
+   - The gateway only admits its own surface labels (`cli`, `tui`, `gui`, `acp`, `tool`, `oneshot`). `--source antigravity` is refused; `hermes-worker` passes `--source gui` (`gui` maps to the `desktop` platform so dispatches appear under the Desktop umbrella). `--source oneshot` is avoided because it hides sessions from Desktop pickers.
    - Create-mode arguments from `buildChatArgs`:
      ```text
      [--usage-file <path>] chat --query-file <tempPromptFile> --format stream-json --in <repoRoot> -c "<sessionName> #<runId>" --create-if-missing --yolo --source gui --provider <provider> --model <model> --reasoning <reasoning> [--skills <list>]
