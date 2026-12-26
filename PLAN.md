@@ -252,7 +252,7 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
 ### 4.6 Supporting Modules
 
 - **`src/exec.ts`**: Cross-spawn wrapper `run` with output truncation, timeout kill via `killProcessTree` (`taskkill /T /F` on Windows, `SIGKILL` elsewhere), exit/close grace handling, `runGit`, and `gitOrThrow`.
-- **`src/run-log.ts`**: Formats stream-json events into `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, and `[Hermes:Step]` log lines and writes the per-run log.
+- **`src/run-log.ts`**: Formats stream-json events into `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, `[Hermes:Step]`, and `[Hermes:Output]` (for non-JSON/malformed lines) log lines, renders subagent activity into `[Hermes:Subagent:<shortId>]` lines, and writes the per-run log.
 - **`src/run-registry.ts`**: Atomic run-state and conversation-session storage under `RUN_STATE_DIR`, PID liveness checks, abandoned-run detection, stale-run pruning, and sentinel formatting.
 - **`src/wait.ts`**: Wait CLI that tails a run log, polls the run record, emits telemetry and the final sentinel, clears finished state, and reports abandoned or missing runs.
 - **`src/quota-probe.ts` & `src/quota-providers/`**: Token-free probes and opt-in pre-flight quota gates (`opencode-go`, `openrouter`) plus Antigravity quota summary used by the wait telemetry table.
