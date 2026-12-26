@@ -67,7 +67,7 @@ hide the session from Desktop pickers.
 
 Every dispatch appends a human-readable tail to `<RUN_STATE_DIR>/<runId>.log` as Hermes emits
 events: `[Hermes:Start]`, `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, `[Hermes:Step]`,
-`[Hermes:Stderr]` and `[Hermes:Warn]`. A read or search result is dropped because its
+`[Hermes:Output]`, `[Hermes:Subagent:<shortId>]`, `[Hermes:Stderr]` and `[Hermes:Warn]`. A read or search result is dropped because its
 `[Hermes:Tool]` line already names what was read; a terminal call emits one `[Hermes:Exec]` line
 rather than both a Tool and an Exec line. Hermes' `tool_call_id` and name-only result events are
 correlated for suppression, and JSON-encoded result envelopes are unwrapped before clipping. Child
