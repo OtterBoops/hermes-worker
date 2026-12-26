@@ -34,6 +34,7 @@ import {
   clearRunState,
   isPidAlive,
   isRunAbandoned,
+  listRunStates,
   pruneStaleRuns,
   readConversationSession,
   readRunState,
@@ -42,6 +43,7 @@ import {
   writeRunState,
   type ConversationSessionRecord,
   type RunState,
+  type RunStateClassification,
 } from "./run-registry.js";
 
 export interface DispatchOptions {
@@ -2779,15 +2781,101 @@ const recordedAfterTree = (state: RunState | null): string | null => {
   return typeof after === "string" && after ? after : null;
 };
 
+export interface WorktreeRunSummary {
+  runId: string;
+  runHandle: string;
+  status: RunStateClassification;
+  abandoned: boolean;
+  sessionId: string | null;
+  sessionName: string;
+  startedAt: number;
+  changesKept: boolean;
+  diffStats?: {
+    totals: DiffStats["totals"];
+  };
+  verification?: {
+    passed: boolean;
+  };
+  waitCommand?: string;
+}
+
+const summarizeListedRun = (entry: {
+  state: RunState;
+  status: RunStateClassification;
+  abandoned: boolean;
+}): WorktreeRunSummary => {
+  const { state, status, abandoned } = entry;
+  const recordedResult =
+    state.result && typeof state.result === "object"
+      ? (state.result as Record<string, unknown>)
+      : null;
+
+  const sessionId =
+    typeof state.sessionId === "string" && state.sessionId
+      ? state.sessionId
+      : typeof recordedResult?.sessionId === "string" && recordedResult.sessionId
+        ? recordedResult.sessionId
+        : null;
+
+  const summary: WorktreeRunSummary = {
+    runId: state.runId,
+    runHandle: `agy-${state.runId}`,
+    status,
+    abandoned,
+    sessionId,
+    sessionName: typeof state.sessionName === "string" ? state.sessionName : "",
+    startedAt: typeof state.startedAt === "number" && Number.isFinite(state.startedAt) ? state.startedAt : 0,
+    changesKept: recordedResult?.changesKept === true,
+  };
+
+  const recordedDiffStats =
+    recordedResult?.diffStats && typeof recordedResult.diffStats === "object"
+      ? (recordedResult.diffStats as Partial<DiffStats>)
+      : null;
+  const totals = recordedDiffStats?.totals;
+  if (
+    totals &&
+    typeof totals === "object" &&
+    typeof totals.files === "number" &&
+    typeof totals.added === "number" &&
+    typeof totals.removed === "number"
+  ) {
+    summary.diffStats = {
+      totals: {
+        files: totals.files,
+        added: totals.added,
+        removed: totals.removed,
+      },
+    };
+  }
+
+  const verification =
+    recordedResult?.verification && typeof recordedResult.verification === "object"
+      ? (recordedResult.verification as Partial<VerificationReceipt>)
+      : null;
+  if (verification && typeof verification.passed === "boolean") {
+    summary.verification = { passed: verification.passed };
+  }
+
+  if (status === "running") {
+    summary.waitCommand = waitCommandFor(state.runId);
+  }
+
+  return summary;
+};
+
 /**
- * Discard reverts the checkout to the tree the run started from; cancel stops a live run and does
- * the same; inspect performs a read-only check of the run's kept or active state.
+ * List discovers recorded runs for the repository; inspect performs a read-only check of a run's
+ * kept or active state; discard reverts the checkout to the tree the run started from; cancel
+ * stops a live run and does the same.
  */
 export const manageWorktree = async (options: {
-  action: "discard" | "cancel" | "inspect";
+  action: "list" | "discard" | "cancel" | "inspect";
   cwd: string;
-  /** The run handle hermes_dispatch reported (`agy-<runId>`). */
+  /** The run handle hermes_dispatch reported (`agy-<runId>`). Optional for `list`. */
   runHandle?: string;
+  /** Whether `list` includes completed and cancelled runs (default true). */
+  includeCompleted?: boolean;
   /** The run that is itself calling this after finishing; its state file still says `running`. */
   activeRunId?: string;
 }): Promise<{
@@ -2802,7 +2890,32 @@ export const manageWorktree = async (options: {
   diffStats?: DiffStats;
   verification?: VerificationReceipt | null;
   changesKept?: boolean;
+  runs?: WorktreeRunSummary[];
 }> => {
+  if (options.action === "list") {
+    const topLevel = await runGit(options.cwd, ["rev-parse", "--show-toplevel"]);
+    if (!topLevel.ok) {
+      return {
+        success: false,
+        message: `${options.cwd} is not a git repository: ${(topLevel.stderr || topLevel.stdout).trim()}`,
+      };
+    }
+    const repoRoot = path.resolve(topLevel.stdout.trim());
+    const runs = listRunStates({
+      repoRoot,
+      includeCompleted: options.includeCompleted,
+    }).map(summarizeListedRun);
+    return {
+      success: true,
+      repoRoot,
+      runs,
+      message:
+        runs.length === 0
+          ? `No runs found in ${repoRoot}.`
+          : `Found ${runs.length} run(s) in ${repoRoot}.`,
+    };
+  }
+
   const handle = (options.runHandle ?? "").trim();
   const match = handle.match(/^agy-([A-Za-z0-9_-]+)$/);
   const fallbackRunId =

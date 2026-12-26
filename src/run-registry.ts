@@ -10,6 +10,21 @@ export const RUN_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 export type RunStatus = "running" | "completed";
 
+export type RunStateClassification = "running" | "abandoned" | "completed" | "cancelled";
+
+export interface ClassifiedRunState {
+  state: RunState;
+  status: RunStateClassification;
+  abandoned: boolean;
+}
+
+export interface ListRunStatesOptions {
+  /** Scope results to runs recorded for this repository root. */
+  repoRoot?: string;
+  /** Include completed and cancelled runs (default true). */
+  includeCompleted?: boolean;
+}
+
 export interface RunState {
   status: RunStatus;
   runId: string;
@@ -178,11 +193,30 @@ export const isPidAlive = (pid: number | null | undefined): boolean => {
 export const isRunAbandoned = (state: RunState): boolean =>
   state.status === "running" && typeof state.workerPid === "number" && !isPidAlive(state.workerPid);
 
-/**
- * Synchronous because the caller is a status render, and an await between the listing and the
- * records would let a run finish midway and report itself as still active.
- */
-export const listActiveRuns = (): RunState[] => {
+export const isRunCancelledState = (state: RunState): boolean => {
+  const result = state.result;
+  return Boolean(result && typeof result === "object" && (result as { cancelled?: unknown }).cancelled === true);
+};
+
+export const classifyRunState = (state: RunState): RunStateClassification => {
+  if (isRunCancelledState(state)) return "cancelled";
+  if (state.status === "completed") return "completed";
+  return isRunAbandoned(state) ? "abandoned" : "running";
+};
+
+const runStartedAt = (state: RunState): number =>
+  typeof state.startedAt === "number" && Number.isFinite(state.startedAt) ? state.startedAt : 0;
+
+/** Case- and separator-insensitive, so one repository is one record on every platform. */
+const windowsPaths = process.platform === "win32";
+
+const repoPathKey = (value: string): string => {
+  const resolved = path.resolve(value);
+  const normal = (windowsPaths ? resolved.replace(/\//g, "\\").toLowerCase() : resolved).replace(/[\\/]+$/, "");
+  return normal || resolved;
+};
+
+const readAllRunStates = (): RunState[] => {
   let entries: string[];
   try {
     entries = fs.readdirSync(RUN_STATE_DIR);
@@ -191,23 +225,48 @@ export const listActiveRuns = (): RunState[] => {
     return [];
   }
 
-  const active: RunState[] = [];
+  const states: RunState[] = [];
   for (const entry of entries) {
     if (!entry.endsWith(".json")) continue;
     // The conversation map is not a run record: readRunState would reject it anyway, but naming it
     // here keeps a map of every thread out of the per-run loop.
     if (entry === CONVERSATION_SESSIONS_FILE) continue;
     const state = readRunState(entry.slice(0, -".json".length));
-    // An abandoned record is still `running` on disk but no process will ever complete it, so it
-    // must not appear as a live run in the status listing.
-    if (state?.status === "running" && !isRunAbandoned(state)) active.push(state);
+    if (state) states.push(state);
   }
 
   // Newest first, so a status listing is stable regardless of readdir order. startedAt is coerced
   // because readRunState only guarantees `status`, and a NaN comparator leaves the order arbitrary.
-  const startedAt = (state: RunState): number =>
-    typeof state.startedAt === "number" && Number.isFinite(state.startedAt) ? state.startedAt : 0;
-  return active.sort((a, b) => startedAt(b) - startedAt(a) || a.runId.localeCompare(b.runId));
+  return states.sort((a, b) => runStartedAt(b) - runStartedAt(a) || a.runId.localeCompare(b.runId));
+};
+
+/**
+ * Synchronous because the caller is a status render, and an await between the listing and the
+ * records would let a run finish midway and report itself as still active.
+ */
+export const listActiveRuns = (): RunState[] =>
+  readAllRunStates().filter((state) => state.status === "running" && !isRunAbandoned(state));
+
+/**
+ * Lists every recorded run in `RUN_STATE_DIR`, classified as running, abandoned, completed, or
+ * cancelled. Scoped to one repository when `repoRoot` is supplied.
+ */
+export const listRunStates = (options: ListRunStatesOptions = {}): ClassifiedRunState[] => {
+  const repoKey = options.repoRoot ? repoPathKey(options.repoRoot) : null;
+  const includeCompleted = options.includeCompleted ?? true;
+
+  const listed: ClassifiedRunState[] = [];
+  for (const state of readAllRunStates()) {
+    if (repoKey !== null && (!state.repoRoot || repoPathKey(state.repoRoot) !== repoKey)) continue;
+    const status = classifyRunState(state);
+    if (!includeCompleted && (status === "completed" || status === "cancelled")) continue;
+    listed.push({
+      state,
+      status,
+      abandoned: status === "abandoned",
+    });
+  }
+  return listed;
 };
 
 /** The log is part of the run's state: leaving it behind leaks a full transcript into tmpdir. */
@@ -246,9 +305,6 @@ export interface ConversationSessionRecord {
   lastAfterTreeSha: string;
   updatedAt: number;
 }
-
-/** Case- and separator-insensitive, so one repository is one record on every platform. */
-const windowsPaths = process.platform === "win32";
 
 const conversationPathKey = (value: string): string => {
   const normal = (windowsPaths ? value.replace(/\//g, "\\").toLowerCase() : value).replace(/[\\/]+$/, "");
