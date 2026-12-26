@@ -201,7 +201,7 @@ Exports:
 
 ### 4.4 `src/memory-manager.ts` & `src/python-bridge.ts` - `write_approval` & Batch Salvage Engine
 
-Integrates with Hermes' Python runtime and `hermes_bootstrap` so operations respect `tools/write_approval.py`, `hermes_cli/write_approval_commands.py`, and `tools/memory_tool_store.py:MemoryStore`. `python-bridge.ts` runs a persistent Python helper that handles bridge requests such as `inspect`, `pending`, `diagnose`, `salvage`, `approve`, `reject`, `session_info`, and `subagent_activity`.
+Integrates with Hermes' Python runtime (adding `HERMES_AGENT_ROOT` to `sys.path` and falling back to `pm.environments.activate_dependencies` when `tools.write_approval` is not importable) so operations respect `tools/write_approval.py`, `hermes_cli/write_approval_commands.py`, and `tools/memory_tool_store.py:MemoryStore`. `python-bridge.ts` writes `hermes_bridge.py` once per process (`ensureScript`) and spawns a fresh one-shot Python process per `runBridge` call with temporary request/response JSON files (cleaned up in `finally`), handling `inspect`, `pending`, `diagnose`, `salvage`, `approve`, `reject`, `projects_list`, `session_info`, `sessions_list`, `subagent_activity`, and `interrupt_session`.
 
 Exports:
 1. `inspectMemory(): Promise<MemoryInspection>`
