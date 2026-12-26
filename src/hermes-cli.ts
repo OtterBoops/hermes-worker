@@ -12,6 +12,7 @@ import {
   isBlockedRelativePath,
   normalizeGuardrailPath,
   scanPromptForSecrets,
+  validateAllowedPaths,
   validateModifiedFiles,
 } from "./guardrails.js";
 import { hermesCommand, hermesExe, readHermesConfigProvider, stateDbPath } from "./hermes-paths.js";
@@ -77,6 +78,10 @@ export interface DispatchOptions {
   enforceQuotaGate?: boolean;
   /** Bypass the active provider's pre-flight quota gate even when HERMES_QUOTA_GATE is enabled. */
   ignoreQuotaPace?: boolean;
+  /** Forbid any working-tree modification; out-of-scope edits are reverted after the run. */
+  readOnly?: boolean;
+  /** Repo-relative path prefixes or globs the run is allowed to modify; other edits are reverted. */
+  allowedPaths?: string[];
   /** Compaction probe, replaced in tests so rotation is driven without a live session store. */
   sessionProbe?: (sessionId: string, repoRoot: string) => Promise<SessionAfterRun>;
   /** Provider quota probe, replaced in tests so gating runs without hitting the network. */
@@ -2197,7 +2202,10 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
     const before = snapshotPendingIds();
     // Turn 1's prompt: the caller's task plus the boundary, and the workspace delta when a previous
     // turn of the same conversation left changes behind.
-    let promptText = injectWorkerBoundary(options.prompt);
+    let promptText = injectWorkerBoundary(options.prompt, {
+      readOnly: options.readOnly,
+      allowedPaths: options.allowedPaths,
+    });
     let turnSessionName = sessionName;
     let sessionId = resumeTarget;
     let afterTreeSha = baselineTreeSha;
@@ -2486,6 +2494,10 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         writtenDuringRun.join("\0"),
         new Set(validateModifiedFiles(result.modifiedFiles, repoRoot).violations),
       );
+      const scopeVerdict = validateAllowedPaths(result.modifiedFiles, {
+        readOnly: options.readOnly,
+        allowedPaths: options.allowedPaths,
+      });
 
       result.diff = await diffTreeSnapshots(repoRoot, baselineTreeSha, afterTreeSha);
       if (result.diff.length > MAX_DIFF_CHARS) {
@@ -2559,6 +2571,17 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
         const reverted = await revertRun(blocked.created);
         await forgetConversation();
         result.message = `Security violation: ${violations.join(", ")} - changes reverted${reverted}.${unrestorable}`;
+        return result;
+      }
+
+      if (!scopeVerdict.valid) {
+        result.success = false;
+        result.violations = scopeVerdict.violations;
+        const reverted = await revertRun(blocked.created);
+        await forgetConversation();
+        result.message = options.readOnly
+          ? `Read-only violation: modified ${scopeVerdict.violations.join(", ")} - changes reverted${reverted}.`
+          : `Scope violation (outside allowedPaths): ${scopeVerdict.violations.join(", ")} - changes reverted${reverted}.`;
         return result;
       }
 
