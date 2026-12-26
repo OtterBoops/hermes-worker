@@ -201,24 +201,33 @@ server.registerTool(
 server.registerTool(
   "hermes_worktree_action",
   {
-    title: "Inspect, revert or cancel a bridge run",
+    title: "List, inspect, revert or cancel bridge runs",
     description:
-      "Work with a run hermes_dispatch reported, identified by its run handle (runHandle, " +
-      "`agy-<runId>`). inspect performs a read-only check of the run's kept or active state " +
-      "(status, tree SHAs, diffStats, verification receipt, changesKept) without mutating the " +
-      "checkout or state file. discard reverts the checkout to the tree the run started from: " +
-      "files the run added are deleted and files it modified or deleted are restored, scoped to " +
-      "that run's own changes so unrelated edits survive. cancel is the only action that interrupts " +
-      "a running dispatch: it kills the run's process tree, settles the run state so no waiter " +
-      "hangs, asks the Hermes Gateway to interrupt the run's session turn and waits for it to go " +
-      "idle, then reverts the checkout the same way.",
+      "Work with runs hermes_dispatch reported, identified by runHandle (`agy-<runId>`). list " +
+      "discovers runs recorded for the repository (running, abandoned, completed, cancelled) with " +
+      "their runHandle, session info, changesKept, diff totals, verification pass state, and " +
+      "waitCommand for live runs (runHandle is omitted for list). inspect performs a read-only " +
+      "check of a run's kept or active state (status, tree SHAs, diffStats, verification receipt, " +
+      "changesKept) without mutating the checkout or state file. discard reverts the checkout to " +
+      "the tree the run started from: files the run added are deleted and files it modified or " +
+      "deleted are restored, scoped to that run's own changes so unrelated edits survive. cancel " +
+      "is the only action that interrupts a running dispatch: it kills the run's process tree, " +
+      "settles the run state so no waiter hangs, asks the Hermes Gateway to interrupt the run's " +
+      "session turn and waits for it to go idle, then reverts the checkout the same way.",
     inputSchema: {
-      action: z.enum(["inspect", "discard", "cancel"]),
+      action: z.enum(["list", "inspect", "discard", "cancel"]),
       cwd: z.string().describe("Repository root."),
       runHandle: z
         .string()
         .optional()
-        .describe("Run handle reported by hermes_dispatch (runHandle / `agy-<runId>`)."),
+        .describe(
+          "Run handle reported by hermes_dispatch (runHandle / `agy-<runId>`). " +
+            "Required for inspect, discard, and cancel; optional for list.",
+        ),
+      includeCompleted: z
+        .boolean()
+        .optional()
+        .describe("For action=list, include completed and cancelled runs (default true)."),
     },
   },
   guard(async (args) => manageWorktree(args)),

@@ -735,6 +735,143 @@ test("inspect returns read-only state for kept runs and recomputes missing diffS
   assert.match(missing.message, /No run record found/);
 });
 
+test("list returns classified runs for the repository without requiring runHandle", async (t) => {
+  const { repo } = await makeRepo(t);
+  const { repo: otherRepo } = await makeRepo(t);
+  const tag = `${process.pid}-${Date.now().toString(36)}`;
+  const liveId = `list-live-${tag}`;
+  const abandonedId = `list-abandoned-${tag}`;
+  const completedId = `list-completed-${tag}`;
+  const cancelledId = `list-cancelled-${tag}`;
+  const otherId = `list-other-${tag}`;
+
+  t.after(async () => {
+    for (const runId of [liveId, abandonedId, completedId, cancelledId, otherId]) {
+      await clearRunState(runId);
+    }
+  });
+
+  // Empty repo lists cleanly.
+  const empty = await manageWorktree({ action: "list", cwd: repo });
+  assert.equal(empty.success, true, empty.message);
+  assert.deepEqual(empty.runs, []);
+  assert.match(empty.message, /No runs found/);
+
+  await writeRunState({
+    status: "running",
+    runId: liveId,
+    sessionName: "live-task",
+    repoRoot: repo,
+    sessionId: "sess-live",
+    startedAt: 4_000,
+    workerPid: process.pid,
+  });
+  await writeRunState({
+    status: "running",
+    runId: abandonedId,
+    sessionName: "crashed-task",
+    repoRoot: repo,
+    sessionId: "sess-abandoned",
+    startedAt: 3_000,
+    workerPid: 2_147_483_647,
+  });
+  await writeRunState({
+    status: "completed",
+    runId: completedId,
+    sessionName: "kept-task",
+    repoRoot: repo,
+    sessionId: "sess-kept",
+    startedAt: 2_000,
+    result: {
+      success: true,
+      changesKept: true,
+      diffStats: {
+        files: [{ path: "a.ts", status: "M", added: 10, removed: 2 }],
+        totals: { files: 1, added: 10, removed: 2 },
+      },
+      verification: { command: "npm test", exitCode: 0, timedOut: false, passed: true, turns: 1 },
+    },
+  });
+  await writeRunState({
+    status: "completed",
+    runId: cancelledId,
+    sessionName: "cancelled-task",
+    repoRoot: repo,
+    sessionId: "sess-cancelled",
+    startedAt: 1_000,
+    result: {
+      success: false,
+      cancelled: true,
+      changesKept: false,
+    },
+  });
+  await writeRunState({
+    status: "running",
+    runId: otherId,
+    sessionName: "other-repo-task",
+    repoRoot: otherRepo,
+    startedAt: 5_000,
+    workerPid: process.pid,
+  });
+
+  // Works from a subdirectory of the repo too.
+  const subdir = path.join(repo, "nested");
+  fs.mkdirSync(subdir, { recursive: true });
+
+  const listed = await manageWorktree({ action: "list", cwd: subdir });
+  assert.equal(listed.success, true, listed.message);
+  assert.equal(listed.repoRoot, path.resolve(repo));
+  assert.equal(listed.runs?.length, 4);
+
+  const [live, abandoned, completed, cancelled] = listed.runs ?? [];
+  assert.equal(live.runId, liveId);
+  assert.equal(live.runHandle, `agy-${liveId}`);
+  assert.equal(live.status, "running");
+  assert.equal(live.abandoned, false);
+  assert.equal(live.sessionId, "sess-live");
+  assert.equal(live.sessionName, "live-task");
+  assert.equal(live.startedAt, 4_000);
+  assert.equal(live.changesKept, false);
+  assert.equal(live.diffStats, undefined);
+  assert.equal(live.verification, undefined);
+  assert.ok(live.waitCommand?.includes(liveId), "live runs include a waitCommand");
+
+  assert.equal(abandoned.runId, abandonedId);
+  assert.equal(abandoned.status, "abandoned");
+  assert.equal(abandoned.abandoned, true);
+  assert.equal(abandoned.waitCommand, undefined, "abandoned runs omit waitCommand");
+
+  assert.equal(completed.runId, completedId);
+  assert.equal(completed.runHandle, `agy-${completedId}`);
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.abandoned, false);
+  assert.equal(completed.changesKept, true);
+  assert.deepEqual(completed.diffStats, { totals: { files: 1, added: 10, removed: 2 } });
+  assert.deepEqual(completed.verification, { passed: true });
+  assert.equal(completed.waitCommand, undefined);
+
+  assert.equal(cancelled.runId, cancelledId);
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.abandoned, false);
+  assert.equal(cancelled.changesKept, false);
+  assert.equal(cancelled.waitCommand, undefined);
+
+  // includeCompleted: false returns only running and abandoned runs.
+  const activeOnly = await manageWorktree({ action: "list", cwd: repo, includeCompleted: false });
+  assert.equal(activeOnly.success, true, activeOnly.message);
+  assert.deepEqual(
+    activeOnly.runs?.map((entry) => entry.runId),
+    [liveId, abandonedId],
+  );
+
+  // Non-git directory fails cleanly.
+  const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-nongit-"));
+  t.after(() => fs.rmSync(nonGitDir, { recursive: true, force: true }));
+  const badCwd = await manageWorktree({ action: "list", cwd: nonGitDir });
+  assert.equal(badCwd.success, false);
+  assert.match(badCwd.message, /not a git repository/);
+});
+
 /**
  * 'close' waits for every holder of the child's stdout/stderr pipes, so a detached grandchild that
  * inherited them can keep it away forever. The exit event is the only proof the run itself is over.

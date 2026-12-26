@@ -11,6 +11,7 @@ import {
   HERMES_DISPATCH_FAILED_PREFIX,
   HERMES_DISPATCH_SENTINEL_PREFIX,
   RUN_STATE_DIR,
+  classifyRunState,
   clearConversationSession,
   clearRunState,
   formatDispatchSentinel,
@@ -18,6 +19,7 @@ import {
   isPidAlive,
   isRunAbandoned,
   listActiveRuns,
+  listRunStates,
   pruneStaleRuns,
   readConversationSession,
   readRunState,
@@ -652,4 +654,70 @@ test("sentinel helpers name the run and use the documented prefixes", () => {
   assert.equal(HERMES_DISPATCH_FAILED_PREFIX, "<<<HERMES_DISPATCH_FAILED:");
   assert.equal(formatDispatchSentinel("abc-123"), "<<<HERMES_DISPATCH_COMPLETE:abc-123>>>");
   assert.equal(formatFailedSentinel("abc-123"), "<<<HERMES_DISPATCH_FAILED:abc-123>>>");
+});
+
+test("listRunStates classifies running, abandoned, completed, and cancelled runs and filters by repoRoot", async (t) => {
+  const repoA = path.join(os.tmpdir(), uniqueId("list-repo-a"));
+  const repoB = path.join(os.tmpdir(), uniqueId("list-repo-b"));
+  const liveId = uniqueId("list-live");
+  const abandonedId = uniqueId("list-abandoned");
+  const completedId = uniqueId("list-completed");
+  const cancelledId = uniqueId("list-cancelled");
+  const otherRepoId = uniqueId("list-other");
+  const noRepoId = uniqueId("list-norepo");
+
+  fs.mkdirSync(RUN_STATE_DIR, { recursive: true });
+  t.after(async () => {
+    for (const runId of [liveId, abandonedId, completedId, cancelledId, otherRepoId, noRepoId]) {
+      await clearRunState(runId);
+    }
+  });
+
+  await writeRunState(runningState(liveId, { repoRoot: repoA, startedAt: 4_000, workerPid: process.pid }));
+  await writeRunState(runningState(abandonedId, { repoRoot: repoA, startedAt: 3_000, workerPid: DEAD_PID }));
+  await writeRunState({
+    ...runningState(completedId, { repoRoot: repoA, startedAt: 2_000 }),
+    status: "completed",
+    result: { success: true, changesKept: true },
+  });
+  await writeRunState({
+    ...runningState(cancelledId, { repoRoot: repoA, startedAt: 1_000 }),
+    status: "completed",
+    result: { success: false, cancelled: true },
+  });
+  await writeRunState(runningState(otherRepoId, { repoRoot: repoB, startedAt: 5_000, workerPid: process.pid }));
+  await writeRunState(runningState(noRepoId, { startedAt: 6_000, workerPid: process.pid }));
+
+  const scoped = listRunStates({ repoRoot: `${repoA}${path.sep}` });
+  assert.deepEqual(
+    scoped.map((entry) => ({ runId: entry.state.runId, status: entry.status, abandoned: entry.abandoned })),
+    [
+      { runId: liveId, status: "running", abandoned: false },
+      { runId: abandonedId, status: "abandoned", abandoned: true },
+      { runId: completedId, status: "completed", abandoned: false },
+      { runId: cancelledId, status: "cancelled", abandoned: false },
+    ],
+  );
+
+  const activeOnly = listRunStates({ repoRoot: repoA, includeCompleted: false });
+  assert.deepEqual(
+    activeOnly.map((entry) => ({ runId: entry.state.runId, status: entry.status, abandoned: entry.abandoned })),
+    [
+      { runId: liveId, status: "running", abandoned: false },
+      { runId: abandonedId, status: "abandoned", abandoned: true },
+    ],
+  );
+
+  const unscopedIds = new Set(listRunStates().map((entry) => entry.state.runId));
+  for (const runId of [liveId, abandonedId, completedId, cancelledId, otherRepoId, noRepoId]) {
+    assert.equal(unscopedIds.has(runId), true, `unscoped listRunStates should include ${runId}`);
+  }
+
+  assert.equal(classifyRunState(runningState("x", { workerPid: process.pid })), "running");
+  assert.equal(classifyRunState(runningState("x", { workerPid: DEAD_PID })), "abandoned");
+  assert.equal(classifyRunState({ ...runningState("x"), status: "completed", result: { success: true } }), "completed");
+  assert.equal(
+    classifyRunState({ ...runningState("x"), status: "completed", result: { success: false, cancelled: true } }),
+    "cancelled",
+  );
 });
