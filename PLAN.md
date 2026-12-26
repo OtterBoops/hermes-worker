@@ -224,7 +224,7 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
 
 `dispatchHermesTask(options)` pipeline:
 1. **Guardrails**: `scanPromptForSecrets` rejects credential-looking prompts before git is touched. `injectWorkerBoundary` prepends the operational contract.
-2. **Project Binding**: `resolveAntigravityProject` resolves the repository root and Hermes project.
+2. **Project Binding & Checkout Reservation**: `resolveAntigravityProject` resolves the repository root and Hermes project. Before preparing the snapshot or starting a turn, `dispatchHermesTask` checks `listActiveRuns` and acquires a per-checkout reservation lock (`acquireRepoReservation` in `src/run-registry.ts`, released once the initial `running` state file is published), refusing overlapping dispatches on the same `repoRoot` with the conflicting run's handle, wait command, and cancel hint.
 3. **Baseline Snapshot**: `captureWorkingTreeSnapshot(repoRoot)` writes a tree object through a throwaway index, excluding blocked secret paths from the tree while leaving them on disk.
 4. **Turn Loop**:
    - `buildChatArgs` spawns `hermes chat` in the checkout (`--in <repoRoot>`) with `--query-file`, `--format stream-json`, `--source gui`, and defaults to `config.yaml` `model.provider` (falling back to `opencode-go`) + `deepseek-v4.1-flash`/`high` unless overridden.
@@ -253,7 +253,7 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
 
 - **`src/exec.ts`**: Cross-spawn wrapper `run` with output truncation, timeout kill via `killProcessTree` (`taskkill /T /F` on Windows, `SIGKILL` elsewhere), exit/close grace handling, `runGit`, and `gitOrThrow`.
 - **`src/run-log.ts`**: Formats stream-json events into `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, and `[Hermes:Step]` log lines and writes the per-run log.
-- **`src/run-registry.ts`**: Atomic run-state and conversation-session storage under `RUN_STATE_DIR`, PID liveness checks, abandoned-run detection, stale-run pruning, and sentinel formatting.
+- **`src/run-registry.ts`**: Atomic run-state and conversation-session storage under `RUN_STATE_DIR`, PID liveness checks, abandoned-run detection, stale-run pruning, per-checkout reservation locks (`acquireRepoReservation`, `repoReservationPath`, `REPO_RESERVATION_PREFIX`), and sentinel formatting.
 - **`src/wait.ts`**: Wait CLI that tails a run log, polls the run record, emits telemetry and the final sentinel, clears finished state, and reports abandoned or missing runs.
 - **`src/quota-probe.ts` & `src/quota-providers/`**: Token-free probes and opt-in pre-flight quota gates (`opencode-go`, `openrouter`) plus Antigravity quota summary used by the wait telemetry table.
 - **`src/hermes-paths.ts`**: Platform-aware resolution of `HERMES_HOME`, Hermes binaries, databases, pending directories, Antigravity metadata, and the Python interpreter.
