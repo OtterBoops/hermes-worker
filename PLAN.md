@@ -175,10 +175,12 @@ Exports:
 3. `validateModifiedFiles(files: string[], repoRoot: string): { valid: boolean; violations: string[] }`
    - Normalizes paths, rejects `..` escapes, NTFS alternate data streams, blocked directories, symlink/junction escapes outside `repoRoot`, and in-repo symlinks resolving to blocked files.
    - Returns `{ valid: false, violations }` when any path violates the rules.
-4. `scanPromptForSecrets(prompt: string): { safe: boolean; reason?: string }`
+4. `validateAllowedPaths(modifiedFiles: string[], options: AllowedPathsOptions): ModificationVerdict`
+   - Enforces optional `readOnly` (forbids all modifications) or repo-relative `allowedPaths` prefix/glob constraints on modified files, returning `{ valid: false, violations }` for any out-of-scope, escaping, or absolute path (ignoring empty/whitespace-only entries).
+5. `scanPromptForSecrets(prompt: string): { safe: boolean; reason?: string }`
    - Rejects prompts containing private key blocks, GitHub/GitLab/npm tokens, OpenRouter/Anthropic/OpenAI keys, AWS access key IDs, Google API keys, Slack tokens, Stripe live keys, and HuggingFace tokens.
-5. `injectWorkerBoundary(prompt: string): string`
-   - Prepends the `[WORKER OPERATIONAL BOUNDARY]` contract describing the checkout-direct execution model, blocked paths, local testing permission, `delegate_task` parallelism, and the requirement to leave changes uncommitted in the checkout.
+6. `injectWorkerBoundary(prompt: string, options?: AllowedPathsOptions): string`
+   - Prepends the `[WORKER OPERATIONAL BOUNDARY]` contract describing the checkout-direct execution model, blocked paths, local testing permission, `delegate_task` parallelism, and the requirement to leave changes uncommitted in the checkout. When `options` sets `readOnly` or `allowedPaths`, appends the corresponding scope rule.
    - Idempotent: a prompt that already starts with the exact generated block is returned unchanged.
 
 ---
