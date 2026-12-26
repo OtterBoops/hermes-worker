@@ -244,7 +244,9 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
    - Every dispatch publishes a run record before returning and appends a live log under `RUN_STATE_DIR` (`<tmpdir>/hermes-worker-runs/<runId>.json` and `.log`).
    - A `running` answer includes `waitCommand`; the wait CLI tails the log live, then prints a telemetry table, one `<<<HERMES_DISPATCH_COMPLETE:<runId>>>` or `<<<HERMES_DISPATCH_FAILED:<runId>>>` sentinel, and the result summary/message.
 7. **`manageWorktree`**:
-   - `discard` reverts the checkout to the tree the run started from, scoped to the run's own changes.
+   - `list` discovers recorded runs for the repository (`running`, `abandoned`, `completed`, `cancelled`), optionally filtered with `includeCompleted` (default `true`).
+   - `inspect` performs a read-only check of a run's kept or active state (`status`, tree SHAs, `diffStats`, `summary`, `verification`, `changesKept`) and optionally returns the isolated `baselineTreeSha..afterTreeSha` diff (`includeDiff`, `paths`).
+   - `discard` reverts the checkout to the tree the run started from, scoped to the run's own changes (or to selected `paths`, refreshing `afterTreeSha`/`diffStats` when other edits remain).
    - `cancel` kills the live run's process tree, waits for quiescence, settles the run state, interrupts the run's Hermes Gateway session (`session.interrupt`, waiting for the session to go idle) and then reverts the same way. If the session does not go idle or its idle state cannot be confirmed, cancel fails without touching the checkout so it can be retried.
 
 ---
