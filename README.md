@@ -80,7 +80,6 @@ table and one sentinel line:
 ```
 [Hermes Worker] Tailing run 20261108234625-4u18...
 [Hermes:Step] Planning the change
-[Hermes:Tool] terminal (pnpm test)
 [Hermes:Exec] pnpm test
 [Hermes:Result] c1 -> 67 tests passing
 [Hermes Dispatch Telemetry] SUCCESS
