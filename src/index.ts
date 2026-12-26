@@ -223,13 +223,16 @@ server.registerTool(
       "discovers runs recorded for the repository (running, abandoned, completed, cancelled) with " +
       "their runHandle, session info, changesKept, diff totals, verification pass state, and " +
       "waitCommand for live runs (runHandle is omitted for list). inspect performs a read-only " +
-      "check of a run's kept or active state (status, tree SHAs, diffStats, verification receipt, " +
-      "changesKept) without mutating the checkout or state file. discard reverts the checkout to " +
-      "the tree the run started from: files the run added are deleted and files it modified or " +
-      "deleted are restored, scoped to that run's own changes so unrelated edits survive. cancel " +
-      "is the only action that interrupts a running dispatch: it kills the run's process tree, " +
-      "settles the run state so no waiter hangs, asks the Hermes Gateway to interrupt the run's " +
-      "session turn and waits for it to go idle, then reverts the checkout the same way.",
+      "check of a run's kept or active state (status, tree SHAs, diffStats, summary, verification " +
+      "receipt, changesKept) without mutating the checkout or state file; set includeDiff=true " +
+      "(and optional paths) to return the isolated baselineTreeSha..afterTreeSha patch. discard " +
+      "reverts the checkout to the tree the run started from: files the run added are deleted and " +
+      "files it modified or deleted are restored, scoped to that run's own changes so unrelated " +
+      "edits survive; pass paths to surgically revert only selected files and refresh " +
+      "afterTreeSha/diffStats in the retained run state when other edits remain. cancel is the " +
+      "only action that interrupts a running dispatch: it kills the run's process tree, settles " +
+      "the run state so no waiter hangs, asks the Hermes Gateway to interrupt the run's session " +
+      "turn and waits for it to go idle, then reverts the checkout the same way.",
     inputSchema: {
       action: z.enum(["list", "inspect", "discard", "cancel"]),
       cwd: z.string().describe("Repository root."),
@@ -244,6 +247,21 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("For action=list, include completed and cancelled runs (default true)."),
+      includeDiff: z
+        .boolean()
+        .optional()
+        .describe(
+          "For action='inspect': include the isolated baselineTreeSha..afterTreeSha diff " +
+            "(optionally scoped by paths). Defaults to false.",
+        ),
+      paths: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Optional repo-relative literal file or directory paths. Scopes the diff for " +
+            "action='inspect' (when includeDiff=true) or surgically reverts only matching files " +
+            "for action='discard'.",
+        ),
     },
   },
   guard(async (args) => manageWorktree(args)),
