@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -97,6 +98,21 @@ export const pruneStaleRuns = async (maxAgeMs: number = 24 * 60 * 60 * 1000): Pr
   const cutoff = Date.now() - maxAgeMs;
   let removed = 0;
   for (const entry of entries) {
+    if (entry.startsWith(REPO_RESERVATION_PREFIX) && entry.endsWith(REPO_RESERVATION_SUFFIX)) {
+      const target = path.join(RUN_STATE_DIR, entry);
+      try {
+        const stat = await fsp.stat(target);
+        if (!stat.isFile() || stat.mtimeMs > cutoff) continue;
+        const raw = await fsp.readFile(target, "utf8");
+        const holder = parseRepoReservation(raw);
+        if (holder && isPidAlive(holder.workerPid)) continue;
+        await fsp.unlink(target);
+        removed += 1;
+      } catch {
+        // A vanished or already-reclaimed reservation is the desired end state.
+      }
+      continue;
+    }
     if (!STALE_RUN_ENTRY.test(entry)) continue;
     // The conversation map outlives every run it describes: it is state, not litter.
     if (entry === CONVERSATION_SESSIONS_FILE) continue;
@@ -508,4 +524,164 @@ export const clearConversationSession = async (conversationId: string, repoRoot?
     if (kept.length === records.length) return;
     await writeConversationRecords(kept).catch(() => undefined);
   });
+};
+
+/** Prefix for per-checkout reservation locks held while a dispatch prepares its initial running state. */
+export const REPO_RESERVATION_PREFIX = "repo-";
+const REPO_RESERVATION_SUFFIX = ".lock";
+const REPO_RESERVATION_STALE_MS = 60_000;
+const REPO_RESERVATION_READ_WAIT_MS = 500;
+
+interface RepoReservationRecord {
+  runId: string;
+  repoRoot: string;
+  workerPid: number;
+  startedAt: number;
+}
+
+export type RepoReservationResult =
+  | { acquired: true; release: () => Promise<void> }
+  | { acquired: false; conflict: RunState };
+
+export const repoReservationPath = (repoRoot: string): string => {
+  const digest = createHash("sha256").update(repoPathKey(repoRoot)).digest("hex").slice(0, 16);
+  return path.join(RUN_STATE_DIR, `${REPO_RESERVATION_PREFIX}${digest}${REPO_RESERVATION_SUFFIX}`);
+};
+
+const parseRepoReservation = (raw: string): RepoReservationRecord | null => {
+  try {
+    const parsed = JSON.parse(raw) as Partial<RepoReservationRecord> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (typeof parsed.runId !== "string" || !parsed.runId) return null;
+    if (typeof parsed.repoRoot !== "string" || !parsed.repoRoot) return null;
+    if (typeof parsed.workerPid !== "number" || !Number.isFinite(parsed.workerPid) || parsed.workerPid <= 0) {
+      return null;
+    }
+    const startedAt =
+      typeof parsed.startedAt === "number" && Number.isFinite(parsed.startedAt) ? parsed.startedAt : 0;
+    return { runId: parsed.runId, repoRoot: parsed.repoRoot, workerPid: parsed.workerPid, startedAt };
+  } catch {
+    return null;
+  }
+};
+
+const releaseLockFileIfMatches = async (lockPath: string, expectedRaw: string): Promise<boolean> => {
+  let current: string;
+  try {
+    current = await fsp.readFile(lockPath, "utf8");
+  } catch {
+    return false;
+  }
+  if (current !== expectedRaw) return false;
+  await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+  return true;
+};
+
+const readLockFileSnapshot = async (lockPath: string): Promise<LockSnapshot | null> => {
+  try {
+    const raw = await fsp.readFile(lockPath, "utf8");
+    const mtimeMs = (await fsp.stat(lockPath)).mtimeMs;
+    return { raw, mtimeMs };
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Reserves a checkout across simultaneous dispatches until the caller publishes its initial
+ * `running` state file. Uses `wx` atomic creation so two concurrent calls cannot both pass the
+ * active-run check before either writes its run record.
+ */
+export const acquireRepoReservation = async (
+  repoRoot: string,
+  runId: string,
+): Promise<RepoReservationResult> => {
+  await fsp.mkdir(RUN_STATE_DIR, { recursive: true });
+  const key = repoPathKey(repoRoot);
+  const lockPath = repoReservationPath(repoRoot);
+  const payload = JSON.stringify({
+    runId,
+    repoRoot,
+    workerPid: process.pid,
+    startedAt: Date.now(),
+  } satisfies RepoReservationRecord);
+
+  const findActiveConflict = (): RunState | undefined =>
+    listActiveRuns().find(
+      (state) => state.runId !== runId && typeof state.repoRoot === "string" && repoPathKey(state.repoRoot) === key,
+    );
+
+  const deadline = Date.now() + REPO_RESERVATION_READ_WAIT_MS;
+  for (;;) {
+    try {
+      const handle = await fsp.open(lockPath, "wx");
+      try {
+        await handle.writeFile(payload, "utf8");
+      } catch (writeErr) {
+        await handle.close().catch(() => undefined);
+        await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+        throw writeErr;
+      }
+      await handle.close();
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const snapshot = await readLockFileSnapshot(lockPath);
+      if (snapshot === null) continue;
+      const holder = parseRepoReservation(snapshot.raw);
+      if (holder) {
+        const abandoned =
+          !isPidAlive(holder.workerPid) || Date.now() - snapshot.mtimeMs > REPO_RESERVATION_STALE_MS;
+        if (abandoned) {
+          await releaseLockFileIfMatches(lockPath, snapshot.raw);
+          continue;
+        }
+        const published = readRunState(holder.runId);
+        if (published?.status === "running" && !isRunAbandoned(published)) {
+          return { acquired: false, conflict: published };
+        }
+        return {
+          acquired: false,
+          conflict: {
+            status: "running",
+            runId: holder.runId,
+            sessionName: "",
+            repoRoot: holder.repoRoot,
+            startedAt: holder.startedAt,
+            workerPid: holder.workerPid,
+            sessionId: null,
+          },
+        };
+      }
+      if (Date.now() - snapshot.mtimeMs > REPO_RESERVATION_STALE_MS) {
+        await releaseLockFileIfMatches(lockPath, snapshot.raw);
+        continue;
+      }
+      if (Date.now() > deadline) {
+        const active = findActiveConflict();
+        if (active) return { acquired: false, conflict: active };
+        await releaseLockFileIfMatches(lockPath, snapshot.raw);
+        continue;
+      }
+      await sleep(LOCK_POLL_MS);
+    }
+  }
+
+  // Re-check active runs after taking the lock: a predecessor may have published its running
+  // record and released its reservation right before our `wx` succeeded.
+  const conflict = findActiveConflict();
+  if (conflict) {
+    await releaseLockFileIfMatches(lockPath, payload);
+    return { acquired: false, conflict };
+  }
+
+  let released = false;
+  return {
+    acquired: true,
+    release: async (): Promise<void> => {
+      if (released) return;
+      released = true;
+      await releaseLockFileIfMatches(lockPath, payload);
+    },
+  };
 };

@@ -31,10 +31,12 @@ import { getQuotaProvider, type QuotaGateContext } from "./quota-probe.js";
 import { createStreamFormatter, createSubagentFormatter, openRunLog, type RunLog } from "./run-log.js";
 import {
   RUN_ID_PATTERN,
+  acquireRepoReservation,
   clearConversationSession,
   clearRunState,
   isPidAlive,
   isRunAbandoned,
+  listActiveRuns,
   listRunStates,
   pruneStaleRuns,
   readConversationSession,
@@ -2184,6 +2186,18 @@ const enforceProviderQuotaGate = async (
   }
 };
 
+const formatActiveRunConflictError = (conflict: RunState, repoRoot: string): string => {
+  const conflictHandle = `agy-${conflict.runId}`;
+  const conflictWaitCommand = waitCommandFor(conflict.runId);
+  const sessionDetail = conflict.sessionId ? `sessionId=${conflict.sessionId}` : "sessionId=pending";
+  return (
+    `Refused to dispatch: checkout '${repoRoot}' already has an active run ` +
+    `(runId=${conflict.runId}, runHandle=${conflictHandle}, ${sessionDetail}). ` +
+    `Wait for it with: ${conflictWaitCommand} — or cancel it with: ` +
+    `hermes_worktree_action action=cancel runHandle=${conflictHandle} cwd=${JSON.stringify(repoRoot)}.`
+  );
+};
+
 export const dispatchHermesTask = async (options: DispatchOptions): Promise<DispatchOutcome> => {
   const scan = scanPromptForSecrets(options.prompt);
   if (!scan.safe) {
@@ -2222,6 +2236,47 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
   // A crashed dispatch never reaches clearRunState, so every dispatch is what reaps the ones before
   // it: reaping from the record writer instead would delete files under a caller that never asked.
   await pruneStaleRuns().catch(() => undefined);
+
+  // Two overlapping dispatches against the same checkout corrupt each other's baselineTreeSha..afterTreeSha
+  // snapshots and break discard/cancel rollbacks. Fail fast if a live run already owns this repoRoot.
+  const activeConflict = listActiveRuns().find(
+    (state) => state.runId !== runId && typeof state.repoRoot === "string" && samePath(state.repoRoot, repoRoot),
+  );
+  if (activeConflict) {
+    throw new Error(formatActiveRunConflictError(activeConflict, repoRoot));
+  }
+
+  const reservation = await acquireRepoReservation(repoRoot, runId);
+  if (!reservation.acquired) {
+    throw new Error(formatActiveRunConflictError(reservation.conflict, repoRoot));
+  }
+
+  try {
+    return await dispatchReservedTask(
+      options,
+      { project, repoRoot, runId, configuredProvider, quotaGateEnabled, mayResumeSession },
+      reservation.release,
+    );
+  } finally {
+    await reservation.release();
+  }
+};
+
+interface ReservedDispatchContext {
+  project: ResolvedProject;
+  repoRoot: string;
+  runId: string;
+  configuredProvider: string;
+  quotaGateEnabled: boolean;
+  mayResumeSession: boolean;
+}
+
+const dispatchReservedTask = async (
+  options: DispatchOptions,
+  context: ReservedDispatchContext,
+  releaseReservation: () => Promise<void>,
+): Promise<DispatchOutcome> => {
+  const { project, repoRoot, runId, configuredProvider, quotaGateEnabled, mayResumeSession } = context;
   const sessionName = options.sessionName ?? `[AGY] ${truncateTitle(options.prompt, 48)}`;
   const timeoutSeconds = options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
   const fastWaitSeconds = options.fastWaitSeconds ?? DEFAULT_FAST_WAIT_SECONDS;
@@ -2916,6 +2971,7 @@ export const dispatchHermesTask = async (options: DispatchOptions): Promise<Disp
   })();
 
   await publish(runningState());
+  await releaseReservation();
 
   const raced = await raceFastWait(completion, fastWaitSeconds);
   if (raced.done) {

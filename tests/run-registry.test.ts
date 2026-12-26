@@ -11,6 +11,7 @@ import {
   HERMES_DISPATCH_FAILED_PREFIX,
   HERMES_DISPATCH_SENTINEL_PREFIX,
   RUN_STATE_DIR,
+  acquireRepoReservation,
   classifyRunState,
   clearConversationSession,
   clearRunState,
@@ -24,6 +25,7 @@ import {
   readConversationSession,
   readRunState,
   releaseConversationLock,
+  repoReservationPath,
   runLogPath,
   runStatePath,
   writeConversationSession,
@@ -720,4 +722,100 @@ test("listRunStates classifies running, abandoned, completed, and cancelled runs
     classifyRunState({ ...runningState("x"), status: "completed", result: { success: false, cancelled: true } }),
     "cancelled",
   );
+});
+
+test("acquireRepoReservation blocks overlapping reservations on one checkout and isolates others", async (t) => {
+  const repoA = path.join(os.tmpdir(), uniqueId("repo-a"));
+  const repoB = path.join(os.tmpdir(), uniqueId("repo-b"));
+  const run1 = uniqueId("res-1");
+  const run2 = uniqueId("res-2");
+  const run3 = uniqueId("res-3");
+  t.after(async () => {
+    await fsp.rm(repoReservationPath(repoA), { force: true }).catch(() => undefined);
+    await fsp.rm(repoReservationPath(repoB), { force: true }).catch(() => undefined);
+  });
+
+  const first = await acquireRepoReservation(repoA, run1);
+  assert.equal(first.acquired, true, "first reservation on repoA must succeed");
+
+  const overlap = await acquireRepoReservation(repoA, run2);
+  assert.equal(overlap.acquired, false, "second reservation on repoA must fail fast");
+  if (!overlap.acquired) {
+    assert.equal(overlap.conflict.runId, run1);
+    assert.equal(overlap.conflict.workerPid, process.pid);
+  }
+
+  const other = await acquireRepoReservation(repoB, run3);
+  assert.equal(other.acquired, true, "reservation on a different checkout must succeed concurrently");
+  if (other.acquired) await other.release();
+
+  if (first.acquired) await first.release();
+  assert.equal(fs.existsSync(repoReservationPath(repoA)), false, "release removes the reservation file");
+
+  const afterRelease = await acquireRepoReservation(repoA, run2);
+  assert.equal(afterRelease.acquired, true, "checkout can be reserved again after release");
+  if (afterRelease.acquired) await afterRelease.release();
+});
+
+test("acquireRepoReservation reclaims an abandoned lock and rejects when an active run exists", async (t) => {
+  const repo = path.join(os.tmpdir(), uniqueId("repo-abandoned"));
+  const activeRunId = uniqueId("res-active");
+  const newRunId = uniqueId("res-new");
+  const lockPath = repoReservationPath(repo);
+  t.after(async () => {
+    await clearRunState(activeRunId);
+    await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+  });
+
+  // Seed a lock left behind by a dead worker pid.
+  await fsp.mkdir(RUN_STATE_DIR, { recursive: true });
+  await fsp.writeFile(
+    lockPath,
+    JSON.stringify({ runId: "dead-run", repoRoot: repo, workerPid: DEAD_PID, startedAt: 1_000 }),
+    "utf8",
+  );
+
+  const reclaimed = await acquireRepoReservation(repo, newRunId);
+  assert.equal(reclaimed.acquired, true, "an abandoned reservation must be reclaimed");
+  if (reclaimed.acquired) await reclaimed.release();
+
+  // Now publish an active run record and verify acquireRepoReservation rejects and cleans up its lock.
+  await writeRunState(runningState(activeRunId, { repoRoot: repo, workerPid: process.pid, sessionId: "sess-live" }));
+  const blocked = await acquireRepoReservation(repo, newRunId);
+  assert.equal(blocked.acquired, false, "an active run record must block a new reservation");
+  if (!blocked.acquired) {
+    assert.equal(blocked.conflict.runId, activeRunId);
+    assert.equal(blocked.conflict.sessionId, "sess-live");
+  }
+  assert.equal(fs.existsSync(lockPath), false, "a rejected reservation must not leave its lock behind");
+});
+
+test("pruneStaleRuns removes aged abandoned repo reservations and keeps live ones", async (t) => {
+  const liveRepo = path.join(os.tmpdir(), uniqueId("prune-res-live"));
+  const deadRepo = path.join(os.tmpdir(), uniqueId("prune-res-dead"));
+  const liveLock = repoReservationPath(liveRepo);
+  const deadLock = repoReservationPath(deadRepo);
+  t.after(async () => {
+    await fsp.rm(liveLock, { force: true }).catch(() => undefined);
+    await fsp.rm(deadLock, { force: true }).catch(() => undefined);
+  });
+
+  await fsp.mkdir(RUN_STATE_DIR, { recursive: true });
+  await fsp.writeFile(
+    liveLock,
+    JSON.stringify({ runId: "live-run", repoRoot: liveRepo, workerPid: process.pid, startedAt: 1_000 }),
+    "utf8",
+  );
+  await fsp.writeFile(
+    deadLock,
+    JSON.stringify({ runId: "dead-run", repoRoot: deadRepo, workerPid: DEAD_PID, startedAt: 1_000 }),
+    "utf8",
+  );
+  backdate(liveLock, 48);
+  backdate(deadLock, 48);
+
+  await pruneStaleRuns(60 * 60 * 1000);
+
+  assert.equal(fs.existsSync(liveLock), true, "a live worker's reservation survives pruning");
+  assert.equal(fs.existsSync(deadLock), false, "an abandoned reservation is reaped");
 });
