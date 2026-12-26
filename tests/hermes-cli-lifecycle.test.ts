@@ -1275,3 +1275,148 @@ test("the hook sandbox and the repo bin directory travel in the child env", () =
   const empty = sandboxedGitEnv({}, "h", "C:\\repo");
   assert.equal(empty.PATH, `C:\\repo\\node_modules\\.bin`);
 });
+
+test("dispatchHermesTask fails fast when another live run already owns the same checkout", async (t) => {
+  const activeRunId = `active-${process.pid}-${Date.now().toString(36)}`;
+  const blockedRunId = `blocked-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, callsPath } = await makeDispatchRepo(t);
+  const subDir = path.join(repo, "nested");
+  fs.mkdirSync(subDir, { recursive: true });
+  t.after(async () => {
+    await clearRunState(activeRunId);
+    await clearRunState(blockedRunId);
+  });
+
+  await writeRunState({
+    status: "running",
+    runId: activeRunId,
+    sessionName: "[AGY] active",
+    repoRoot: path.resolve(repo),
+    startedAt: Date.now(),
+    workerPid: process.pid,
+    sessionId: "sess-conflict-42",
+  });
+
+  for (const targetCwd of [repo, subDir]) {
+    await assert.rejects(
+      () =>
+        dispatchHermesTask({
+          cwd: targetCwd,
+          prompt: "Second overlapping dispatch.",
+          runId: blockedRunId,
+          fastWaitSeconds: 120,
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /Refused to dispatch/);
+        assert.match(error.message, new RegExp(activeRunId));
+        assert.match(error.message, new RegExp(`agy-${activeRunId}`));
+        assert.match(error.message, /sess-conflict-42/);
+        assert.match(error.message, /wait\.(js|ts)/);
+        assert.match(error.message, /action=cancel/);
+        return true;
+      },
+    );
+  }
+
+  assert.equal(readStubCalls(callsPath).length, 0, "a refused overlapping dispatch must never spawn Hermes");
+});
+
+test("dispatchHermesTask ignores an abandoned run record for the same checkout", async (t) => {
+  const abandonedRunId = `abandoned-${process.pid}-${Date.now().toString(36)}`;
+  const freshRunId = `fresh-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t);
+  t.after(async () => {
+    await clearRunState(abandonedRunId);
+    await clearRunState(freshRunId);
+  });
+
+  await writeRunState({
+    status: "running",
+    runId: abandonedRunId,
+    sessionName: "[AGY] dead",
+    repoRoot: path.resolve(repo),
+    startedAt: Date.now() - 10_000,
+    workerPid: 2_147_483_647,
+    sessionId: "sess-dead",
+  });
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add auto-applied.ts.",
+    runId: freshRunId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+  assert.equal(result.success, true, result.message);
+});
+
+test("simultaneous dispatches against the same checkout serialize via reservation and reject the overlap", async (t) => {
+  const runA = `race-a-${process.pid}-${Date.now().toString(36)}`;
+  const runB = `race-b-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, { sleepMs: 400 });
+  t.after(async () => {
+    await clearRunState(runA);
+    await clearRunState(runB);
+  });
+
+  const [outcomeA, outcomeB] = await Promise.allSettled([
+    dispatchHermesTask({
+      cwd: repo,
+      prompt: "First concurrent dispatch.",
+      runId: runA,
+      fastWaitSeconds: 0.1,
+    }),
+    dispatchHermesTask({
+      cwd: repo,
+      prompt: "Second concurrent dispatch.",
+      runId: runB,
+      fastWaitSeconds: 0.1,
+    }),
+  ]);
+
+  const fulfilled = [outcomeA, outcomeB].filter((o) => o.status === "fulfilled");
+  const rejected = [outcomeA, outcomeB].filter((o) => o.status === "rejected");
+  assert.equal(fulfilled.length, 1, "exactly one simultaneous dispatch may acquire the checkout");
+  assert.equal(rejected.length, 1, "the overlapping dispatch must be rejected");
+
+  const winnerRunId = fulfilled[0].value.runId;
+  const err = rejected[0].reason as Error;
+  assert.match(err.message, /Refused to dispatch/);
+  assert.match(err.message, new RegExp(winnerRunId));
+  assert.match(err.message, new RegExp(`agy-${winnerRunId}`));
+  assert.match(err.message, /action=cancel/);
+
+  // Wait for the winning background run to finish so temp dirs clean up cleanly.
+  for (let attempt = 0; attempt < 100 && readRunState(winnerRunId)?.status !== "completed"; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+});
+
+test("concurrent dispatches against different checkouts do not block each other", async (t) => {
+  const runA = `diff-a-${process.pid}-${Date.now().toString(36)}`;
+  const runB = `diff-b-${process.pid}-${Date.now().toString(36)}`;
+  const { repo: repoA } = await makeDispatchRepo(t, { sleepMs: 250 });
+  const { repo: repoB } = await makeRepo(t);
+  t.after(async () => {
+    await clearRunState(runA);
+    await clearRunState(runB);
+  });
+
+  const [resA, resB] = (await Promise.all([
+    dispatchHermesTask({
+      cwd: repoA,
+      prompt: "Work in repoA.",
+      runId: runA,
+      fastWaitSeconds: 120,
+    }),
+    dispatchHermesTask({
+      cwd: repoB,
+      prompt: "Work in repoB.",
+      runId: runB,
+      fastWaitSeconds: 120,
+    }),
+  ])) as [DispatchResult, DispatchResult];
+
+  assert.equal(resA.success, true, resA.message);
+  assert.equal(resB.success, true, resB.message);
+});
