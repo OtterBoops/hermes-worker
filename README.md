@@ -127,7 +127,7 @@ always overrides). The active provider is auto-detected from the resumed session
   free-model naming patterns from docs or assumptions alone. Only add a provider probe after
   verifying it against a live response (or a captured sample). Unknown and unverified providers
   return `null` from `getQuotaProvider()` and fail open with no network calls and no fake metrics.
-- Free models (`-free` on `opencode-go`, `:free` or `openrouter/free` on `openrouter`) skip paid
+- Free models (a `-free`, `:free` or `/free` suffix on `opencode-go`, `:free` or `openrouter/free` on `openrouter`) skip paid
   pace/spend gates.
 
 ## Requirements
