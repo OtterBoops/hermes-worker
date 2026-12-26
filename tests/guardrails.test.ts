@@ -8,6 +8,7 @@ import {
   WORKER_BOUNDARY,
   injectWorkerBoundary,
   scanPromptForSecrets,
+  validateAllowedPaths,
   validateModifiedFiles,
 } from "../src/guardrails.js";
 
@@ -462,4 +463,104 @@ test("an in-repo symlink pointing to a blocked secret file is rejected", (t) => 
   const verdict = validateModifiedFiles(["src/harmless.txt"], inside);
   assert.equal(verdict.valid, false, "symlink to in-repo .env must be blocked");
   assert.deepEqual(verdict.violations, ["src/harmless.txt"]);
+});
+
+test("validateAllowedPaths is a no-op when neither readOnly nor allowedPaths is set", () => {
+  const verdict = validateAllowedPaths(["package.json", "src/index.ts"], {});
+  assert.equal(verdict.valid, true);
+  assert.deepEqual(verdict.violations, []);
+});
+
+test("validateAllowedPaths with readOnly rejects every modified file and overrides allowedPaths", () => {
+  const empty = validateAllowedPaths([], { readOnly: true });
+  assert.equal(empty.valid, true);
+  assert.deepEqual(empty.violations, []);
+
+  const dirty = validateAllowedPaths(["src/index.ts", "README.md"], {
+    readOnly: true,
+    allowedPaths: ["src/", "README.md"],
+  });
+  assert.equal(dirty.valid, false);
+  assert.deepEqual(dirty.violations, ["src/index.ts", "README.md"]);
+});
+
+test("validateAllowedPaths enforces repo-relative prefixes and exact file paths", () => {
+  const verdict = validateAllowedPaths(
+    ["src/index.ts", "src/quota-providers/openrouter.ts", "README.md", "src-extra/index.ts", "package.json", "README.md.bak"],
+    { allowedPaths: ["src/", "./README.md"] },
+  );
+  assert.equal(verdict.valid, false);
+  assert.deepEqual(verdict.violations, ["src-extra/index.ts", "package.json", "README.md.bak"]);
+
+  // A directory prefix without a trailing slash matches files inside it, not sibling prefixes.
+  const dirNoSlash = validateAllowedPaths(
+    ["src/a.ts", "src/nested/b.ts", "src2/c.ts"],
+    { allowedPaths: ["src"] },
+  );
+  assert.equal(dirNoSlash.valid, false);
+  assert.deepEqual(dirNoSlash.violations, ["src2/c.ts"]);
+});
+
+test("validateAllowedPaths supports glob patterns and rejects traversal", () => {
+  const verdict = validateAllowedPaths(
+    [
+      "src/index.ts",
+      "src/a/b/c.ts",
+      "src/index.js",
+      "tests/guardrails.test.ts",
+      "tests/sub/guardrails.test.ts",
+      "README.md",
+      "docs/guide.md",
+      "src/view.tsx",
+      "src/file1.ts",
+      "src/file10.ts",
+      "pnpm-lock.yaml",
+    ],
+    { allowedPaths: ["src/**/*.ts", "tests/*.test.ts", "**/*.md", "src/*.{tsx,jsx}", "src/file?.ts"] },
+  );
+  assert.equal(verdict.valid, false);
+  assert.deepEqual(verdict.violations, ["src/index.js", "tests/sub/guardrails.test.ts", "pnpm-lock.yaml"]);
+
+  // Traversal and absolute paths are never allowed even with `**`.
+  const escape = validateAllowedPaths(["../outside.ts", "/etc/passwd"], { allowedPaths: ["**"] });
+  assert.equal(escape.valid, false);
+  assert.deepEqual(escape.violations, ["../outside.ts", "/etc/passwd"]);
+
+  // Explicit empty allowedPaths forbids all modifications.
+  const none = validateAllowedPaths(["src/index.ts"], { allowedPaths: [] });
+  assert.equal(none.valid, false);
+  assert.deepEqual(none.violations, ["src/index.ts"]);
+
+  // Windows-style backslashes are normalized.
+  const winPaths = validateAllowedPaths(["src\\guardrails.ts"], { allowedPaths: ["src\\"] });
+  assert.equal(winPaths.valid, true);
+  assert.deepEqual(winPaths.violations, []);
+});
+
+test("injectWorkerBoundary states readOnly and allowedPaths contracts upfront and stays idempotent", () => {
+  const prompt = "Audit src/guardrails.ts for edge cases.";
+
+  // Omitting options or passing an empty object matches the default WORKER_BOUNDARY byte-for-byte.
+  assert.equal(injectWorkerBoundary(prompt, {}), injectWorkerBoundary(prompt));
+
+  const ro = injectWorkerBoundary(prompt, { readOnly: true });
+  assert.ok(ro.includes("READ-ONLY MODE"));
+  assert.ok(ro.indexOf("READ-ONLY MODE") < ro.indexOf("[TASK SPECIFICATION]"));
+  assert.equal(injectWorkerBoundary(ro, { readOnly: true }), ro, "readOnly boundary is idempotent");
+  // Upgrading a plain guarded prompt to readOnly prepends the stricter contract.
+  const plain = injectWorkerBoundary(prompt);
+  assert.ok(injectWorkerBoundary(plain, { readOnly: true }).startsWith(ro.slice(0, ro.indexOf("[TASK SPECIFICATION]"))));
+
+  const scoped = injectWorkerBoundary(prompt, { allowedPaths: ["src/", "tests/*.test.ts"] });
+  assert.ok(scoped.includes("ALLOWED PATHS ONLY"));
+  assert.ok(scoped.includes("src/, tests/*.test.ts"));
+  assert.ok(scoped.indexOf("ALLOWED PATHS ONLY") < scoped.indexOf("[TASK SPECIFICATION]"));
+  assert.equal(
+    injectWorkerBoundary(scoped, { allowedPaths: ["src/", "tests/*.test.ts"] }),
+    scoped,
+    "allowedPaths boundary is idempotent",
+  );
+
+  const emptyScoped = injectWorkerBoundary(prompt, { allowedPaths: [] });
+  assert.ok(emptyScoped.includes("No paths are permitted for modification"));
 });

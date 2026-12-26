@@ -162,6 +162,22 @@ server.registerTool(
             "HERMES_MAX_MONTHLY_PACE_PCT; openrouter free daily quota / paid key budget floor via " +
             "HERMES_OPENROUTER_MIN_REMAINING_USD).",
         ),
+      readOnly: z
+        .boolean()
+        .optional()
+        .describe(
+          "Forbid any file modifications in the checkout (for audits and read-only reviews). " +
+            "If Hermes modifies any files, the post-run snapshot firewall reverts the checkout " +
+            "and fails the dispatch with the offending paths in violations.",
+        ),
+      allowedPaths: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Restrict file modifications to these repo-relative path prefixes or globs (e.g. " +
+            "'src/', 'tests/*.test.ts', 'src/**/*.ts', 'README.md'). Any modification outside " +
+            "these paths triggers a post-run revert and fails the dispatch with violations.",
+        ),
     },
   },
   guard(async (args) => dispatchHermesTask(args)),

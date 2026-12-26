@@ -71,6 +71,11 @@ export interface ModificationVerdict {
   violations: string[];
 }
 
+export interface AllowedPathsOptions {
+  readOnly?: boolean;
+  allowedPaths?: string[];
+}
+
 const toPosix = (value: string): string => value.replace(/\\/g, "/");
 
 /**
@@ -230,6 +235,151 @@ export const validateModifiedFiles = (files: string[], repoRoot: string): Modifi
   return { valid: violations.length === 0, violations };
 };
 
+const stripLeadingDotSlash = (value: string): string => {
+  let out = value;
+  while (out.startsWith("./")) out = out.slice(2);
+  return out;
+};
+
+const normalizeScopePath = (raw: string): string => {
+  const posix = toPosix(raw.trim()).replace(/\/+/g, "/");
+  const stripped = stripLeadingDotSlash(posix);
+  if (!stripped) return "";
+  const normalized = path.posix.normalize(stripped);
+  return normalizeGuardrailPath(normalized);
+};
+
+const GLOB_META = /[*?[\]{}]/;
+
+const escapeRegexChar = (ch: string): string =>
+  ch.replace(/[.+^$|()\\]/g, "\\$&");
+
+const globSegmentToRegexSource = (pattern: string): string => {
+  let out = "";
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        // `**/` matches zero or more directory segments so `src/**/*.ts` matches `src/index.ts`.
+        if (pattern[i + 2] === "/") {
+          out += "(?:.*/)?";
+          i += 3;
+          continue;
+        }
+        out += ".*";
+        i += 2;
+        continue;
+      }
+      out += "[^/]*";
+      i += 1;
+      continue;
+    }
+    if (ch === "?") {
+      out += "[^/]";
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      const close = pattern.indexOf("]", i + 1);
+      if (close !== -1) {
+        let body = pattern.slice(i + 1, close);
+        if (body.startsWith("!")) body = `^${body.slice(1)}`;
+        out += `[${body}]`;
+        i = close + 1;
+        continue;
+      }
+      out += "\\[";
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      const close = pattern.indexOf("}", i + 1);
+      if (close !== -1) {
+        const inner = pattern.slice(i + 1, close);
+        const parts = inner.split(",").map((part) => globSegmentToRegexSource(part));
+        out += `(?:${parts.join("|")})`;
+        i = close + 1;
+        continue;
+      }
+      out += "\\{";
+      i += 1;
+      continue;
+    }
+    out += escapeRegexChar(ch);
+    i += 1;
+  }
+  return out;
+};
+
+const compileAllowedPathMatcher = (rawPattern: string): ((file: string) => boolean) | null => {
+  const trimmed = rawPattern.trim();
+  if (!trimmed) return null;
+  const posix = stripLeadingDotSlash(toPosix(trimmed).replace(/\/+/g, "/"));
+  if (!posix || posix === "." || posix.startsWith("/") || posix === ".." || posix.startsWith("../")) {
+    return null;
+  }
+  if (GLOB_META.test(posix)) {
+    const source = `^${globSegmentToRegexSource(posix)}$`;
+    const regex = new RegExp(source, isWindows ? "i" : "");
+    return (file: string) => regex.test(file);
+  }
+  const hasTrailingSlash = posix.endsWith("/");
+  const clean = normalizeGuardrailPath(hasTrailingSlash ? posix.slice(0, -1) : posix);
+  if (!clean || clean === "." || clean === ".." || clean.startsWith("../")) return null;
+  const cmp = comparisons(clean);
+  if (hasTrailingSlash) {
+    const prefix = `${cmp}/`;
+    return (file: string) => comparisons(file).startsWith(prefix);
+  }
+  const prefix = `${cmp}/`;
+  return (file: string) => {
+    const target = comparisons(file);
+    return target === cmp || target.startsWith(prefix);
+  };
+};
+
+/**
+ * Enforces optional read-only or repo-relative allowedPaths scope constraints on modified files.
+ * `readOnly: true` forbids all modifications regardless of `allowedPaths`.
+ */
+export const validateAllowedPaths = (
+  modifiedFiles: string[],
+  options: AllowedPathsOptions,
+): ModificationVerdict => {
+  const { readOnly, allowedPaths } = options;
+  if (!readOnly && allowedPaths === undefined) {
+    return { valid: true, violations: [] };
+  }
+
+  const violations: string[] = [];
+  if (readOnly) {
+    for (const file of modifiedFiles) {
+      if (!file.trim()) continue;
+      violations.push(file);
+    }
+    return { valid: violations.length === 0, violations };
+  }
+
+  const matchers = (allowedPaths ?? [])
+    .map(compileAllowedPathMatcher)
+    .filter((matcher): matcher is (file: string) => boolean => matcher !== null);
+
+  for (const file of modifiedFiles) {
+    if (!file.trim()) continue;
+    const normalized = normalizeScopePath(file);
+    if (!normalized || normalized === ".." || normalized.startsWith("../") || path.posix.isAbsolute(normalized)) {
+      violations.push(file);
+      continue;
+    }
+    if (!matchers.some((match) => match(normalized))) {
+      violations.push(file);
+    }
+  }
+
+  return { valid: violations.length === 0, violations };
+};
+
 const SECRET_PROBES: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /-----BEGIN[A-Z ]*PRIVATE KEY-----/, reason: "raw private key block" },
   { pattern: /\bghp_[A-Za-z0-9]{30,}/, reason: "GitHub personal access token (ghp_)" },
@@ -266,9 +416,9 @@ export const scanPromptForSecrets = (prompt: string): PromptScan => {
 };
 
 const BOUNDARY_MARKER = "[WORKER OPERATIONAL BOUNDARY]";
+const TASK_SPEC_MARKER = "[TASK SPECIFICATION]";
 
-export const WORKER_BOUNDARY = [
-  BOUNDARY_MARKER,
+const WORKER_BOUNDARY_RULES = [
   "- You are executing directly in the repository checkout that Antigravity has open, not in a copy of it: your edits land where the user will see them the moment the run finishes.",
   "- Stay focused within this repository root; do not touch .env files, credentials, or remote infrastructure.",
   "- Operate strictly within the current working directory (the repository root). All file reads, edits, and terminal commands must use relative paths within cwd. Never navigate up to, reference, or mutate files outside this repository. If temporary probe fixtures are required for testing, limit them strictly to system temp ($TMPDIR or os.tmpdir()); never touch or create files in $LOCALAPPDATA, user profile directories, or outside temp.",
@@ -280,8 +430,29 @@ export const WORKER_BOUNDARY = [
   "- When delegate_task subagents return verified results, synthesize and integrate them directly without re-running their scratch experiments in the parent session.",
   "- Do not invoke the `hermes` skill or `hermes-worker` MCP tools from inside this worker session (prevents recursive delegation).",
   "- Leave your changes uncommitted in the checkout for Antigravity to review: no git commit, no git push, no branch switching, and no `git checkout --`/`git reset` that would revert work you did not write yourself.",
-  "[TASK SPECIFICATION]",
+];
+
+export const WORKER_BOUNDARY = [
+  BOUNDARY_MARKER,
+  ...WORKER_BOUNDARY_RULES,
+  TASK_SPEC_MARKER,
 ].join("\n");
+
+const buildWorkerBoundary = (options?: AllowedPathsOptions): string => {
+  if (!options?.readOnly && options?.allowedPaths === undefined) return WORKER_BOUNDARY;
+  let scopeRule: string;
+  if (options.readOnly) {
+    scopeRule =
+      "- READ-ONLY MODE: Do NOT create, edit, delete, or otherwise modify any files in this repository checkout. Any file modification will be automatically reverted and will fail the dispatch.";
+  } else {
+    const patterns = (options.allowedPaths ?? []).map((p) => p.trim()).filter(Boolean);
+    scopeRule =
+      patterns.length > 0
+        ? `- ALLOWED PATHS ONLY: You may ONLY modify files matching these repo-relative prefixes/globs: ${patterns.join(", ")}. Do NOT modify any other files (including package.json, lockfiles, or unrelated modules); any out-of-scope modification will be automatically reverted and will fail the dispatch.`
+        : "- ALLOWED PATHS ONLY: No paths are permitted for modification (allowedPaths is empty). Do NOT modify any files in this repository checkout; any file modification will be automatically reverted and will fail the dispatch.";
+  }
+  return [BOUNDARY_MARKER, ...WORKER_BOUNDARY_RULES, scopeRule, TASK_SPEC_MARKER].join("\n");
+};
 
 /**
  * Idempotent because a guarded prompt can be forwarded into another worker: re-prepending would
@@ -289,5 +460,7 @@ export const WORKER_BOUNDARY = [
  * begins with the exact generated block is passed through; a bare marker or a partial header is not
  * a guarded prompt, so quoting the marker cannot buy a run without a contract.
  */
-export const injectWorkerBoundary = (prompt: string): string =>
-  prompt.trimStart().startsWith(WORKER_BOUNDARY) ? prompt : `${WORKER_BOUNDARY}\n\n${prompt}`;
+export const injectWorkerBoundary = (prompt: string, options?: AllowedPathsOptions): string => {
+  const boundary = buildWorkerBoundary(options);
+  return prompt.trimStart().startsWith(boundary) ? prompt : `${boundary}\n\n${prompt}`;
+};

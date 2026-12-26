@@ -28,6 +28,7 @@ import {
   headTreeSha,
   makeDispatchRepo,
   makeRepo,
+  readStubCalls,
   rearmStub,
 } from "./hermes-cli-fixture.js";
 
@@ -759,4 +760,146 @@ test("the revert removes only the blocked paths the run created", async (t) => {
     "REAL=production-token\n",
     "a secret that was already there is not the run's to delete",
   );
+});
+
+test("readOnly dispatch reverts modifications and fails with violations", async (t) => {
+  const runId = `readonly-fail-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, callsPath } = await makeDispatchRepo(t);
+  // Pre-existing caller edit must survive the read-only rollback.
+  fs.writeFileSync(path.join(repo, "README.md"), "# fixture\n\ncaller edit\n", "utf8");
+
+  const conversationId = `conv-ro-${process.pid}-${Date.now().toString(36)}`;
+  const repoRoot = path.resolve((await git(repo, ["rev-parse", "--show-toplevel"])).trim());
+  const seededTree = (await captureWorkingTreeSnapshot(repo)).treeSha;
+  await writeConversationSession({
+    conversationId,
+    repoRoot,
+    sessionId: "sess-ro-previous",
+    initialTreeSha: seededTree,
+    lastAfterTreeSha: seededTree,
+    updatedAt: Date.now(),
+  });
+  t.after(() => clearConversationSession(conversationId));
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Audit the repository without editing anything.",
+    conversationId,
+    readOnly: true,
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.success, false);
+  assert.equal(result.securityViolation, false);
+  assert.deepEqual(result.violations, ["auto-applied.ts"]);
+  assert.match(result.message, /Read-only violation/);
+  assert.match(result.message, /auto-applied\.ts/);
+  assert.match(result.message, /reverted/);
+  assert.equal(result.changesKept, false);
+  assert.deepEqual(result.modifiedFiles, []);
+  assert.equal(result.diff, "");
+  assert.equal(result.afterTreeSha, result.baselineTreeSha);
+  assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false, "added file must be reverted");
+  assert.equal(
+    fs.readFileSync(path.join(repo, "README.md"), "utf8"),
+    "# fixture\n\ncaller edit\n",
+    "pre-existing caller edit must survive",
+  );
+  assert.equal(
+    await readConversationSession(conversationId),
+    null,
+    "a reverted read-only run must clear the conversation binding",
+  );
+  const calls = readStubCalls(callsPath);
+  assert.ok(calls[0]?.prompt?.includes("READ-ONLY MODE"), "the worker boundary must announce read-only mode");
+});
+
+test("readOnly dispatch succeeds when no files are modified", async (t) => {
+  const runId = `readonly-ok-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, { writeAutoApplied: false });
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Audit the repository without editing anything.",
+    readOnly: true,
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.success, true, result.message);
+  assert.deepEqual(result.violations, []);
+  assert.deepEqual(result.modifiedFiles, []);
+});
+
+test("allowedPaths reverts out-of-scope edits and keeps in-scope edits", async (t) => {
+  const failRunId = `scope-fail-${process.pid}-${Date.now().toString(36)}`;
+  const { repo, home, callsPath } = await makeDispatchRepo(t, { sessionId: "sess-scope-fail" });
+  fs.writeFileSync(path.join(repo, "package.json"), '{"name":"fixture"}\n', "utf8");
+  await git(repo, ["add", "package.json"]);
+  await git(repo, ["commit", "-m", "track package.json"]);
+
+  rearmStub({
+    sessionId: "sess-scope-fail",
+    writeUsage: { session_id: "sess-scope-fail", model: DEFAULT_MODEL, provider: "opencode-go", failed: false },
+    payload: {
+      first: { file: "package.json", content: '{"name":"drifted"}\n' },
+      later: { file: "package.json", content: '{"name":"drifted"}\n' },
+      marker: path.join(home, "scope-marker"),
+    },
+    argvLog: callsPath,
+  });
+
+  const failed = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Refactor src/ only.",
+    allowedPaths: ["src/"],
+    runId: failRunId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(failed.success, false);
+  assert.equal(failed.securityViolation, false);
+  assert.deepEqual(failed.violations, ["package.json"]);
+  assert.match(failed.message, /Scope violation/);
+  assert.match(failed.message, /package\.json/);
+  assert.match(failed.message, /reverted/);
+  assert.equal(failed.changesKept, false);
+  assert.equal(
+    fs.readFileSync(path.join(repo, "package.json"), "utf8"),
+    '{"name":"fixture"}\n',
+    "out-of-scope edit to package.json must be reverted",
+  );
+  const calls = readStubCalls(callsPath);
+  assert.ok(
+    calls[0]?.prompt?.includes("ALLOWED PATHS ONLY") && calls[0]?.prompt?.includes("src/"),
+    "the worker boundary must announce allowedPaths",
+  );
+
+  // Now allow the path Hermes writes and verify the dispatch succeeds and keeps the change.
+  const okRunId = `scope-ok-${process.pid}-${Date.now().toString(36)}`;
+  fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+  rearmStub({
+    sessionId: "sess-scope-ok",
+    writeUsage: { session_id: "sess-scope-ok", model: DEFAULT_MODEL, provider: "opencode-go", failed: false },
+    payload: {
+      first: { file: "src/feature.ts", content: "export const ok = true;\n" },
+      later: { file: "src/feature.ts", content: "export const ok = true;\n" },
+      marker: path.join(home, "scope-ok-marker"),
+    },
+  });
+
+  const passed = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Add src/feature.ts.",
+    allowedPaths: ["src/**/*.ts"],
+    runId: okRunId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(passed.success, true, passed.message);
+  assert.deepEqual(passed.violations, []);
+  assert.deepEqual(passed.modifiedFiles, ["src/feature.ts"]);
+  assert.equal(passed.changesKept, true);
+  assert.equal(fs.readFileSync(path.join(repo, "src", "feature.ts"), "utf8"), "export const ok = true;\n");
 });
