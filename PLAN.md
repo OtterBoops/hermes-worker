@@ -51,7 +51,7 @@ Paths are resolved at runtime in `src/hermes-paths.ts`; no host-specific absolut
      [--usage-file <path>] chat --query-file <tempPromptFile> --format stream-json --in <repoRoot> -c "<sessionName> #<runId>" --create-if-missing --yolo --source gui --provider <provider> --model <model> --reasoning <reasoning> [--skills <list>]
      ```
      Resume-mode arguments use `--resume <sessionId>` and omit `--in`, model, provider, reasoning, and skills because a resumed session already owns them.
-   - `--run-budget` is not passed: the gateway CLI rejects it. The `execHermes` process timeout is the budget a dispatch gets.
+   - `--run-budget` is not passed: the gateway CLI rejects it. `execHermes` instead uses an inactivity timeout (`timeoutSeconds`, default 900s) that resets on every `stdout`/`stderr` chunk and on active `createSubagentPoller` subagent updates, rather than a hard wall-clock budget.
 
 3. **Zod Validation Shape**:
    - `package.json` pins `zod@^3.24.2`. Validation failures are read through `result.error.issues`, which is also the v4 shape, so a future v4 upgrade does not require changing error handling.
