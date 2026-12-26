@@ -220,7 +220,7 @@ Exports:
 
 ### 4.5 `src/hermes-cli.ts` - Dispatch Lifecycle & Snapshots
 
-Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSnapshot`, `diffTreeSnapshots`, `restoreWorkingTreeSnapshot`, `manageWorktree`, `listHermesSessions`, `buildChatArgs`, `execHermes`, `runMetadata`, `raceFastWait`, and prompt helpers.
+Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSnapshot`, `diffTreeSnapshots`, `diffTreeStats`, `restoreWorkingTreeSnapshot`, `manageWorktree`, `listHermesSessions`, `buildChatArgs`, `execHermes`, `runMetadata`, `raceFastWait`, and prompt helpers.
 
 `dispatchHermesTask(options)` pipeline:
 1. **Guardrails**: `scanPromptForSecrets` rejects credential-looking prompts before git is touched. `injectWorkerBoundary` prepends the operational contract.
@@ -230,12 +230,12 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
    - `buildChatArgs` spawns `hermes chat` in the checkout (`--in <repoRoot>`) with `--query-file`, `--format stream-json`, `--source gui`, and defaults to `config.yaml` `model.provider` (falling back to `opencode-go`) + `deepseek-v4.1-flash`/`high` unless overridden.
    - Streams JSON events to the run log and collects tool calls, result text, tokens, usage ledger, and session id.
    - Resumes the conversation's session across dispatches; `resumeSessionId`, `newSession`, and `maxCompacts` control session continuation and rotation. A rotated session receives a handoff prompt with the compaction summary and modified files.
-   - Multi-turn verify loop: when `verifyCommand` is configured, `runVerifyCommand` runs in the checkout after each turn. A verification timeout is terminal; a non-zero verification feeds its output back as the next turn's task up to `maxTurns` (default 3, clamped 1..10). The dispatch verdict is computed after the loop from the last verification's exit status.
+   - Multi-turn verify loop: when `verifyCommand` is configured, `runVerifyCommand` runs in the checkout after each turn and records a structured `verification` receipt (`command`, `exitCode`, `timedOut`, `passed`, `turns`, and a clipped `summary` of output). A verification timeout is terminal; a non-zero verification feeds its output back as the next turn's task up to `maxTurns` (default 3, clamped 1..10). The dispatch verdict is computed after the loop from the last verification's exit status.
    - If the Go allowance is refused and a fallback model answers turn 1, the dispatch fails closed (`modelFallback: true`), kills the fallback turn, reverts the checkout, and returns `success: false`.
    - Early CLI detach is detected when the client exits without a terminal `result` frame while delegated subagents or the gateway session may still be active; verification is skipped and the dispatch fails with a do-not-redispatch warning.
    - A run can be cancelled by another process (`hermes_worktree_action action=cancel`); the pipeline checks the run record between phases and stops without spawning another turn or verification into a reverted checkout.
 5. **After Snapshot & Firewall**:
-   - Captures `afterTreeSha`, computes `modifiedFiles` and the binary diff from baseline to after, and validates changed paths with `validateModifiedFiles`.
+   - Captures `afterTreeSha`, computes `modifiedFiles`, structured `diffStats` (via `diffTreeStats`), and the binary diff from baseline to after, and validates changed paths with `validateModifiedFiles`.
    - Also checks `.git` state (hooks/config) and blocked paths that cannot be represented in a tree object.
    - A security violation reverts the run's own changes and reports `securityViolation: true`.
    - Otherwise the changes remain in the checkout for review and `changesKept: true`.
@@ -254,7 +254,7 @@ Exports include `dispatchHermesTask`, `runVerifyCommand`, `captureWorkingTreeSna
 - **`src/exec.ts`**: Cross-spawn wrapper `run` with output truncation, timeout kill via `killProcessTree` (`taskkill /T /F` on Windows, `SIGKILL` elsewhere), exit/close grace handling, `runGit`, and `gitOrThrow`.
 - **`src/run-log.ts`**: Formats stream-json events into `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, and `[Hermes:Step]` log lines and writes the per-run log.
 - **`src/run-registry.ts`**: Atomic run-state and conversation-session storage under `RUN_STATE_DIR`, PID liveness checks, abandoned-run detection, stale-run pruning, and sentinel formatting.
-- **`src/wait.ts`**: Wait CLI that tails a run log, polls the run record, emits telemetry and the final sentinel, clears finished state, and reports abandoned or missing runs.
+- **`src/wait.ts`**: Wait CLI that tails a run log, polls the run record, emits telemetry, the final sentinel, and an optional `[Hermes Result Detail]` block (`buildDetailBlock`: warnings, detached state, changed files, `Diff Stats`, `Verification` receipt, and pending writes), clears finished state, and reports abandoned or missing runs.
 - **`src/quota-probe.ts` & `src/quota-providers/`**: Token-free probes and opt-in pre-flight quota gates (`opencode-go`, `openrouter`) plus Antigravity quota summary used by the wait telemetry table.
 - **`src/hermes-paths.ts`**: Platform-aware resolution of `HERMES_HOME`, Hermes binaries, databases, pending directories, Antigravity metadata, and the Python interpreter.
 
