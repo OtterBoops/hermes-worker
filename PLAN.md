@@ -212,9 +212,9 @@ Exports:
    - Reads newly created pending files after a dispatch run.
 4. `managePendingWrites(params: { action: "list" | "preview" | "diagnose" | "salvage" | "approve" | "reject"; subsystem?: "memory" | "skills" | "all"; id?: string }): Promise<PendingWritesResult>`
    - **`list` / `preview`**: Returns pending records with `id`, `subsystem`, `origin`, `summary`, `created_at`, and operation previews.
-   - **`diagnose`**: Evaluates operations against the live `MemoryStore` without mutating disk, classifying each as `VALID`, `REDUNDANT_NOOP`, `REBINDABLE`, or `CONFLICT`.
-   - **`salvage`**: Drops redundant no-op operations, re-pins rebindable operations, discards records that are entirely redundant, and rewrites partially resolvable records while reporting unresolved conflicts.
-   - **`approve` / `reject`**: Calls Hermes' pending-write handlers through the Python bridge.
+   - **`diagnose`**: Requires `subsystem` `'memory'` or `'skills'` (rejects `'all'`). Evaluates operations against the live `MemoryStore` without mutating disk, classifying each as `VALID`, `REDUNDANT_NOOP`, `REBINDABLE`, or `CONFLICT`.
+   - **`salvage`**: Memory-only (rejects `subsystem: 'skills'`; defaults `id` to `'all'`). Drops redundant no-op operations, re-pins rebindable operations, discards records that are entirely redundant, and rewrites partially resolvable records while reporting unresolved conflicts.
+   - **`approve` / `reject`**: Requires both `id` (or `'all'`) and `subsystem` `'memory'` or `'skills'` (rejects `'all'`). Calls Hermes' pending-write handlers through the Python bridge.
 
 ---
 
