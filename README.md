@@ -127,6 +127,8 @@ always overrides). The active provider is auto-detected from the resumed session
   free-model naming patterns from docs or assumptions alone. Only add a provider probe after
   verifying it against a live response (or a captured sample). Unknown and unverified providers
   return `null` from `getQuotaProvider()` and fail open with no network calls and no fake metrics.
+- Thresholds: `HERMES_MAX_MONTHLY_PACE_PCT` caps the `opencode-go` monthly pace forecast (default 110)
+  and `HERMES_OPENROUTER_MIN_REMAINING_USD` sets the `openrouter` budget floor (default 0).
 - Free models (`-free` on `opencode-go`, `:free` or `openrouter/free` on `openrouter`) skip paid
   pace/spend gates.
 
@@ -136,6 +138,9 @@ always overrides). The active provider is auto-detected from the resumed session
 - A local Hermes install (`HERMES_HOME`, default `%LOCALAPPDATA%\hermes` on Windows or `~/.hermes`
   on POSIX). The interpreter is discovered from the PM dependency environment and probed for
   `tools.write_approval`; override with `HERMES_PYTHON`.
+- Optional overrides: `HERMES_BIN` (Hermes CLI path, otherwise `<HERMES_HOME>/bin/hermes`),
+  `HERMES_MAX_COMPACTS` (default compaction limit, 2) and `HERMES_WAIT_MISSING_GRACE_MS` (wait CLI
+  grace for a missing run record, default 3000).
 
 ## Registering with Antigravity
 
