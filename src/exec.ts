@@ -8,6 +8,8 @@ export interface RunResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  /** True when output hit the 16MB cap or settled via the post-exit grace timer before pipes ended. */
+  truncated?: boolean;
   error?: string;
 }
 
@@ -110,8 +112,8 @@ const killTree = (child: ChildProcess, pid: number | undefined): void => {
 /**
  * Run a command to completion. Never throws on a non-zero exit: the caller decides what a
  * failure means. `windowsHide` keeps the console window from flashing on every git/python call.
- * Settles on 'exit' with a short grace window, because a surviving detached grandchild that
- * inherited the pipes keeps 'close' from ever firing.
+ * Settles on 'close', or on 'exit' after a quiet grace window (reset on pipe data), because a
+ * surviving detached grandchild that inherited the pipes keeps 'close' from ever firing.
  */
 export const run = (
   file: string,
@@ -123,9 +125,11 @@ export const run = (
     const stderr = newCapture();
     let timedOut = false;
     let settled = false;
+    let exited = false;
     let exitCode: number | null = null;
     let timeoutTimer: NodeJS.Timeout | null = null;
     let graceTimer: NodeJS.Timeout | null = null;
+    let graceImmediate: NodeJS.Immediate | null = null;
     let fallbackTimer: NodeJS.Timeout | null = null;
 
     const child = crossSpawn(file, args, {
@@ -143,13 +147,23 @@ export const run = (
       }
     }
 
-    const settle = (code: number | null, error?: string): void => {
+    const clearGrace = (): void => {
+      if (graceTimer) clearTimeout(graceTimer);
+      if (graceImmediate) clearImmediate(graceImmediate);
+      graceTimer = graceImmediate = null;
+    };
+
+    const settle = (code: number | null, error?: string, fromGrace = false): void => {
       if (settled) return;
       settled = true;
       if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (graceTimer) clearTimeout(graceTimer);
+      clearGrace();
       if (fallbackTimer) clearTimeout(fallbackTimer);
-      timeoutTimer = graceTimer = fallbackTimer = null;
+      timeoutTimer = fallbackTimer = null;
+      const truncated =
+        stdout.truncated ||
+        stderr.truncated ||
+        (fromGrace && Boolean((child.stdout && !child.stdout.readableEnded) || (child.stderr && !child.stderr.readableEnded)));
       // A detached grandchild that inherited the pipes keeps them open after this child is gone:
       // dropping our ends is what lets the caller's process exit.
       child.stdout?.destroy();
@@ -159,14 +173,36 @@ export const run = (
         stdout: stdout.text,
         stderr: stderr.text,
         timedOut,
+        ...(truncated ? { truncated: true } : {}),
         ...(error === undefined ? {} : { error }),
       });
     };
 
+    const armExitGrace = (): void => {
+      if (settled || !exited) return;
+      clearGrace();
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        // Defer settling past the I/O poll phase so data already buffered in the pipe
+        // (for instance after an event-loop stall longer than EXIT_GRACE_MS) is read first.
+        graceImmediate = setImmediate(() => {
+          graceImmediate = null;
+          settle(exitCode, undefined, true);
+        });
+      }, EXIT_GRACE_MS);
+    };
+
+    const onData =
+      (capture: Capture) =>
+      (chunk: string): void => {
+        append(capture, chunk);
+        armExitGrace();
+      };
+
     child.stdout?.setEncoding("utf8");
     child.stderr?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => append(stdout, chunk));
-    child.stderr?.on("data", (chunk: string) => append(stderr, chunk));
+    child.stdout?.on("data", onData(stdout));
+    child.stderr?.on("data", onData(stderr));
 
     if (options.timeoutMs) {
       timeoutTimer = setTimeout(() => {
@@ -179,8 +215,8 @@ export const run = (
     child.on("error", (error: Error) => settle(null, error.message));
     child.on("exit", (code: number | null) => {
       exitCode = code;
-      if (settled) return;
-      graceTimer = setTimeout(() => settle(code), EXIT_GRACE_MS);
+      exited = true;
+      armExitGrace();
     });
     child.on("close", (code: number | null) => settle(code ?? exitCode));
   });
