@@ -88,6 +88,29 @@ test("readHermesEnv accepts an optional export prefix", (t) => {
   assert.equal(readHermesEnv("PLAIN_KEY"), "oc_sk_plain");
 });
 
+test("readHermesEnv lets later assignments override earlier ones", (t) => {
+  const home = withHome(t);
+  fs.writeFileSync(
+    path.join(home, ".env"),
+    [
+      "OPENCODE_GO_API_KEY=old-key",
+      "OPENCODE_GO_API_KEY=new-key",
+      "CLEARED_KEY=initial",
+      "CLEARED_KEY=",
+      "QUOTED_OVERRIDE=first",
+      'export QUOTED_OVERRIDE="second"',
+      "COMMENTED_AFTER=kept",
+      "# COMMENTED_AFTER=ignored",
+    ].join("\n"),
+    "utf8",
+  );
+
+  assert.equal(readHermesEnv("OPENCODE_GO_API_KEY"), "new-key");
+  assert.equal(readHermesEnv("CLEARED_KEY"), null);
+  assert.equal(readHermesEnv("QUOTED_OVERRIDE"), "second");
+  assert.equal(readHermesEnv("COMMENTED_AFTER"), "kept");
+});
+
 test("cachedInterpreterIsUsable trusts a bare command and re-checks an absolute path", (t) => {
   const home = withHome(t);
   const present = path.join(home, "python3");
