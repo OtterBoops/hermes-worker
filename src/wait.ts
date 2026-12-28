@@ -28,8 +28,12 @@ const DEFAULT_MISSING_RECORD_GRACE_MS = 3_000;
 /** How long the tail may stay silent before the wait CLI says the run is still alive. */
 const DEFAULT_HEARTBEAT_MS = 30_000;
 
-const missingRecordGraceMs = (): number => {
-  const raw = Number(process.env.HERMES_WAIT_MISSING_GRACE_MS);
+export const missingRecordGraceMs = (
+  value: string | undefined = process.env.HERMES_WAIT_MISSING_GRACE_MS,
+): number => {
+  const trimmed = value?.trim() ?? "";
+  if (!trimmed) return DEFAULT_MISSING_RECORD_GRACE_MS;
+  const raw = Number(trimmed);
   return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_MISSING_RECORD_GRACE_MS;
 };
 
