@@ -315,8 +315,12 @@ const globSegmentToRegexSource = (pattern: string): string => {
 const compileAllowedPathMatcher = (rawPattern: string): ((file: string) => boolean) | null => {
   const trimmed = rawPattern.trim();
   if (!trimmed) return null;
-  const posix = stripLeadingDotSlash(toPosix(trimmed).replace(/\/+/g, "/"));
-  if (!posix || posix === "." || posix.startsWith("/") || posix === ".." || posix.startsWith("../")) {
+  const rawPosix = stripLeadingDotSlash(toPosix(trimmed).replace(/\/+/g, "/"));
+  if (!rawPosix) return null;
+  const hasTrailingSlash = rawPosix.endsWith("/");
+  const normalized = path.posix.normalize(rawPosix);
+  const posix = hasTrailingSlash && !normalized.endsWith("/") ? `${normalized}/` : normalized;
+  if (!posix || posix === "." || posix === "./" || posix.startsWith("/") || posix === ".." || posix.startsWith("../")) {
     return null;
   }
   if (GLOB_META.test(posix)) {
@@ -324,7 +328,6 @@ const compileAllowedPathMatcher = (rawPattern: string): ((file: string) => boole
     const regex = new RegExp(source, isWindows ? "i" : "");
     return (file: string) => regex.test(file);
   }
-  const hasTrailingSlash = posix.endsWith("/");
   const clean = normalizeGuardrailPath(hasTrailingSlash ? posix.slice(0, -1) : posix);
   if (!clean || clean === "." || clean === ".." || clean.startsWith("../")) return null;
   const cmp = comparisons(clean);

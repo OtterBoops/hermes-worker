@@ -537,6 +537,30 @@ test("validateAllowedPaths supports glob patterns and rejects traversal", () => 
   assert.deepEqual(winPaths.violations, []);
 });
 
+test("validateAllowedPaths normalizes internal dot and parent segments in patterns", () => {
+  assert.deepEqual(
+    validateAllowedPaths(["src/index.ts"], { allowedPaths: ["src/./index.ts"] }),
+    { valid: true, violations: [] },
+  );
+  assert.deepEqual(
+    validateAllowedPaths(["src/index.ts"], { allowedPaths: ["src/sub/../index.ts"] }),
+    { valid: true, violations: [] },
+  );
+  assert.deepEqual(
+    validateAllowedPaths(["src/index.ts"], { allowedPaths: ["src/./*.ts"] }),
+    { valid: true, violations: [] },
+  );
+  assert.deepEqual(
+    validateAllowedPaths(["src/index.ts", "src-extra/index.ts"], { allowedPaths: ["src/sub/../"] }),
+    { valid: false, violations: ["src-extra/index.ts"] },
+  );
+  // Patterns that collapse to repo root or escape above it are ignored.
+  assert.deepEqual(
+    validateAllowedPaths(["src/index.ts"], { allowedPaths: ["a/../", "a/../../src/index.ts"] }),
+    { valid: false, violations: ["src/index.ts"] },
+  );
+});
+
 test("injectWorkerBoundary states readOnly and allowedPaths contracts upfront and stays idempotent", () => {
   const prompt = "Audit src/guardrails.ts for edge cases.";
 
