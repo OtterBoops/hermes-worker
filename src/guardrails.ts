@@ -84,12 +84,13 @@ const toPosix = (value: string): string => value.replace(/\\/g, "/");
  */
 export const normalizeGuardrailPath = (posix: string): string => {
   if (!isWindows) return posix;
-  const trailingSlash = posix.endsWith("/") ? "/" : "";
+  const leadingSlash = posix.startsWith("/") ? "/" : "";
+  const trailingSlash = posix.endsWith("/") && posix.length > 1 ? "/" : "";
   const segments = posix
     .split("/")
     .filter(Boolean)
     .map((segment) => (segment === "." || segment === ".." ? segment : segment.replace(/[ .]+$/, "")));
-  return segments.join("/") + trailingSlash;
+  return leadingSlash + segments.join("/") + trailingSlash;
 };
 
 const comparisons = isWindows
@@ -320,7 +321,15 @@ const compileAllowedPathMatcher = (rawPattern: string): ((file: string) => boole
   const hasTrailingSlash = rawPosix.endsWith("/");
   const normalized = path.posix.normalize(rawPosix);
   const posix = hasTrailingSlash && !normalized.endsWith("/") ? `${normalized}/` : normalized;
-  if (!posix || posix === "." || posix === "./" || posix.startsWith("/") || posix === ".." || posix.startsWith("../")) {
+  if (
+    !posix ||
+    posix === "." ||
+    posix === "./" ||
+    posix.startsWith("/") ||
+    /^[a-zA-Z]:(\/|$)/.test(posix) ||
+    posix === ".." ||
+    posix.startsWith("../")
+  ) {
     return null;
   }
   if (GLOB_META.test(posix)) {
@@ -371,7 +380,13 @@ export const validateAllowedPaths = (
   for (const file of modifiedFiles) {
     if (!file.trim()) continue;
     const normalized = normalizeScopePath(file);
-    if (!normalized || normalized === ".." || normalized.startsWith("../") || path.posix.isAbsolute(normalized)) {
+    if (
+      !normalized ||
+      normalized === ".." ||
+      normalized.startsWith("../") ||
+      path.posix.isAbsolute(normalized) ||
+      /^[a-zA-Z]:(\/|$)/.test(normalized)
+    ) {
       violations.push(file);
       continue;
     }

@@ -522,9 +522,9 @@ test("validateAllowedPaths supports glob patterns and rejects traversal", () => 
   assert.deepEqual(verdict.violations, ["src/index.js", "tests/sub/guardrails.test.ts", "pnpm-lock.yaml"]);
 
   // Traversal and absolute paths are never allowed even with `**`.
-  const escape = validateAllowedPaths(["../outside.ts", "/etc/passwd"], { allowedPaths: ["**"] });
+  const escape = validateAllowedPaths(["../outside.ts", "/etc/passwd", "C:\\Windows\\win.ini"], { allowedPaths: ["**"] });
   assert.equal(escape.valid, false);
-  assert.deepEqual(escape.violations, ["../outside.ts", "/etc/passwd"]);
+  assert.deepEqual(escape.violations, ["../outside.ts", "/etc/passwd", "C:\\Windows\\win.ini"]);
 
   // Explicit empty allowedPaths forbids all modifications.
   const none = validateAllowedPaths(["src/index.ts"], { allowedPaths: [] });

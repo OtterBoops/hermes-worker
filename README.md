@@ -17,7 +17,7 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
 
 | Tool | Purpose |
 |---|---|
-| `hermes_dispatch` | Run a task on Hermes directly in the repository checkout Antigravity has open. Snapshots the working tree before and after the run and returns the diff of exactly what Hermes changed, the session id, tool summary, DeepSeek reasoning and any staged memory writes. Multi-turn via `conversationId`, `resumeSessionId`, `newSession` and `maxCompacts`; `verifyCommand` feeds a failing check back as the next turn's task. |
+| `hermes_dispatch` | Run a task on Hermes directly in the repository checkout Antigravity has open. Snapshots the working tree before and after the run and returns the diff of exactly what Hermes changed, the session id, tool summary, DeepSeek reasoning and any staged memory writes. Multi-turn via `conversationId`, `resumeSessionId`, `newSession` and `maxCompacts`; `verifyCommand` feeds a failing check back as the next turn's task; `readOnly` and `allowedPaths` constrain which files may be modified. |
 | `hermes_pending_writes` | `list` / `preview` / `diagnose` / `salvage` / `approve` / `reject` against Hermes' `write_approval` queue. |
 | `hermes_inspect_memory` | `MEMORY.md` / `USER.md` contents, entry counts and character usage, gate state, queue depth. |
 | `hermes_worktree_action` | `list` discovers recorded runs for a repository (`running`, `abandoned`, `completed`, `cancelled`) with their `runHandle`, status, `changesKept`, diff totals, verification status, and `waitCommand`; `inspect` returns read-only run state (`status`, tree SHAs, `diffStats`, `summary`, `verification`, `changesKept`) and optional isolated `diff` (`includeDiff`, `paths`); `discard` reverts the checkout to the tree the run started from, scoped to the run's own changes (or to selected `paths`, refreshing `afterTreeSha`/`diffStats` when other edits remain); `cancel` stops a live run's process tree, interrupts its Hermes Gateway turn and waits for the session to go idle, then reverts the same way. |
@@ -50,10 +50,11 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
 6. If the Go allowance is refused (quota exhausted), the dispatch fails closed: `success: false`,
    `modelFallback: true`, and a `warning` naming the fallback model. The run's changes are reverted,
    so Antigravity never sees fallback-model output presented as work from the pinned model.
-7. Modified files are checked against the guardrails. A violation reverts the run's own changes and
-   reports the paths; an empty run leaves the checkout as it was. Otherwise the changes stay in the
-   checkout, and `hermes_worktree_action action=discard runHandle=agy-<runId>` reverts exactly those
-   changes.
+7. Modified files are checked against the guardrails (and, when set, `readOnly` forbids any file
+   modification while `allowedPaths` restricts edits to matching repo-relative prefixes or globs).
+   A violation reverts the run's own changes and reports the offending paths in `violations`; an
+   empty run leaves the checkout as it was. Otherwise the changes stay in the checkout, and
+   `hermes_worktree_action action=discard runHandle=agy-<runId>` reverts exactly those changes.
 8. The conversation binding records the tree the turn ended on, so the next turn resumes against it.
    The same read reports the model that actually answered: Hermes falls back (429 from the pinned
    provider) without failing the run, so `model`, `provider` and `modelFallback` are returned and a
@@ -67,7 +68,7 @@ hide the session from Desktop pickers.
 
 Every dispatch appends a human-readable tail to `<RUN_STATE_DIR>/<runId>.log` as Hermes emits
 events: `[Hermes:Start]`, `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, `[Hermes:Step]`,
-`[Hermes:Stderr]` and `[Hermes:Warn]`. A read or search result is dropped because its
+`[Hermes:Output]`, `[Hermes:Subagent:<shortId>]`, `[Hermes:Stderr]` and `[Hermes:Warn]`. A read or search result is dropped because its
 `[Hermes:Tool]` line already names what was read; a terminal call emits one `[Hermes:Exec]` line
 rather than both a Tool and an Exec line. Hermes' `tool_call_id` and name-only result events are
 correlated for suppression, and JSON-encoded result envelopes are unwrapped before clipping. Child
@@ -80,7 +81,6 @@ table and one sentinel line:
 ```
 [Hermes Worker] Tailing run 20261108234625-4u18...
 [Hermes:Step] Planning the change
-[Hermes:Tool] terminal (pnpm test)
 [Hermes:Exec] pnpm test
 [Hermes:Result] c1 -> 67 tests passing
 [Hermes Dispatch Telemetry] SUCCESS
@@ -127,7 +127,12 @@ always overrides). The active provider is auto-detected from the resumed session
   free-model naming patterns from docs or assumptions alone. Only add a provider probe after
   verifying it against a live response (or a captured sample). Unknown and unverified providers
   return `null` from `getQuotaProvider()` and fail open with no network calls and no fake metrics.
-- Free models (`-free` on `opencode-go`, `:free` or `openrouter/free` on `openrouter`) skip paid
+- Credentials for the quota probes are read from the environment, then from `$HERMES_HOME/.env`:
+  `OPENCODE_GO_API_KEY` for `opencode-go` (the environment also accepts `OPENCODE_API_KEY`; the
+  `.env` fallback only reads `OPENCODE_GO_API_KEY`), and `OPENROUTER_API_KEY` for `openrouter`.
+- Thresholds: `HERMES_MAX_MONTHLY_PACE_PCT` caps the `opencode-go` monthly pace forecast (default 110)
+  and `HERMES_OPENROUTER_MIN_REMAINING_USD` sets the `openrouter` budget floor (default 0).
+- Free models (a `-free`, `:free` or `/free` suffix on `opencode-go`, `:free` or `openrouter/free` on `openrouter`) skip paid
   pace/spend gates.
 
 ## Requirements
@@ -136,6 +141,9 @@ always overrides). The active provider is auto-detected from the resumed session
 - A local Hermes install (`HERMES_HOME`, default `%LOCALAPPDATA%\hermes` on Windows or `~/.hermes`
   on POSIX). The interpreter is discovered from the PM dependency environment and probed for
   `tools.write_approval`; override with `HERMES_PYTHON`.
+- Optional overrides: `HERMES_BIN` (Hermes CLI path, otherwise `<HERMES_HOME>/bin/hermes`),
+  `HERMES_MAX_COMPACTS` (default compaction limit, 2) and `HERMES_WAIT_MISSING_GRACE_MS` (wait CLI
+  grace for a missing run record, default 3000).
 
 ## Registering with Antigravity
 
