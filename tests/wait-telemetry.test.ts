@@ -16,6 +16,7 @@ import {
 } from "../src/run-registry.js";
 import {
   buildDetailBlock,
+  missingRecordGraceMs,
   recheckAbandoned,
   renderTelemetryTable,
   readTokens,
@@ -257,6 +258,19 @@ test("an unknown duration prints no row rather than the epoch", () => {
   const table = renderTelemetryTable(baseTelemetry({ durationSeconds: null }));
   assert.equal(table.some((line) => line.startsWith("| duration |")), false);
   assert.ok(table.includes("| run | 20261108234625-4u18 |"));
+});
+
+test("missingRecordGraceMs uses default on blank or invalid values and preserves explicit 0", () => {
+  assert.equal(missingRecordGraceMs(undefined), 3_000);
+  assert.equal(missingRecordGraceMs(""), 3_000);
+  assert.equal(missingRecordGraceMs("   "), 3_000);
+  assert.equal(missingRecordGraceMs("\t\n"), 3_000);
+  assert.equal(missingRecordGraceMs("abc"), 3_000);
+  assert.equal(missingRecordGraceMs("-1"), 3_000);
+  assert.equal(missingRecordGraceMs("Infinity"), 3_000);
+  assert.equal(missingRecordGraceMs("0"), 0);
+  assert.equal(missingRecordGraceMs(" 0 "), 0);
+  assert.equal(missingRecordGraceMs("500"), 500);
 });
 
 test("the wait CLI settles a run with no record as FAILED instead of tailing for two hours", async (t) => {
