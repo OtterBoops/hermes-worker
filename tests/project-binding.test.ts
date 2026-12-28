@@ -64,6 +64,13 @@ test("UNC workspace URIs keep their authority as a share", () => {
   assert.equal(fileUriToPath("file://C%3A/Users/dev"), "C:\\Users\\dev");
 });
 
+test("leading double-slash remainder only converts separators on Windows", () => {
+  assert.equal(
+    fileUriToPath("file:////server/share/path"),
+    isWindows ? "\\\\server\\share\\path" : "//server/share/path",
+  );
+});
+
 test("a malformed percent-escape is an error, not a silently raw string", () => {
   assert.throws(() => fileUriToPath("file:///d%3A/bad%ZZ"), /percent-encoding/);
 });
