@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { killProcessTree, run } from "../src/exec.js";
+import { EXIT_GRACE_MS, killProcessTree, run } from "../src/exec.js";
 import { isPidAlive } from "../src/run-registry.js";
 
 const TRUNCATION_MARKER = "[output truncated at 16MB]";
@@ -29,6 +29,7 @@ test("a truncation cut never fabricates a replacement character", async () => {
     "a byte cap that splits a codepoint emits U+FFFD instead of dropping the partial character",
   );
   assert.ok(result.stdout.endsWith(TRUNCATION_MARKER), "the truncation is marked");
+  assert.equal(result.truncated, true, "the truncation flag is set");
   const kept = Buffer.byteLength(result.stdout, "utf8") - Buffer.byteLength(`\n${TRUNCATION_MARKER}`, "utf8");
   assert.ok(kept <= MAX_BUFFER_BYTES, `kept ${kept} bytes, cap is ${MAX_BUFFER_BYTES}`);
   assert.ok(kept > MAX_BUFFER_BYTES - 4, "the cap is filled, not abandoned early");
@@ -94,7 +95,63 @@ test("run captures the whole stdout of a child that exits immediately", async ()
     const result = await run(process.execPath, ["-e", `process.stdout.write("x".repeat(${size}))`]);
     assert.equal(result.code, 0);
     assert.equal(result.stdout.length, size, `the exit grace window dropped output on attempt ${attempt}`);
+    assert.equal(result.truncated, undefined);
   }
+});
+
+test("run drains buffered stdout after an event-loop stall longer than EXIT_GRACE_MS", async () => {
+  const size = 2 * 1024 * 1024;
+  const promise = run(process.execPath, ["-e", `process.stdout.write("y".repeat(${size}))`]);
+  // Give the child time to write and exit, then block the event loop past EXIT_GRACE_MS.
+  await sleep(50);
+  const blockUntil = Date.now() + EXIT_GRACE_MS + 150;
+  while (Date.now() < blockUntil) {
+    // busy wait to simulate a stalled event loop
+  }
+  const result = await promise;
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout.length, size, "buffered output must not be dropped when the grace timer fires after a stall");
+  assert.equal(result.truncated, undefined);
+});
+
+test("run resets the post-exit grace timer on incoming data and flags grace settlements", async (t) => {
+  // Spawn a child that spawns a grandchild holding stdout open, writes chunks spaced < EXIT_GRACE_MS
+  // apart (spanning > EXIT_GRACE_MS total), then goes quiet while still holding the pipe open.
+  const interval = Math.floor(EXIT_GRACE_MS / 2);
+  const grandchildScript = `
+    let count = 0;
+    const id = setInterval(() => {
+      process.stdout.write("c" + count);
+      count += 1;
+      if (count >= 4) {
+        clearInterval(id);
+        setTimeout(() => process.exit(0), ${EXIT_GRACE_MS * 4});
+      }
+    }, ${interval});
+  `;
+  const parentScript = `
+    const { spawn } = require("node:child_process");
+    const gc = spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}], {
+      stdio: ["ignore", "inherit", "ignore"],
+      detached: true,
+    });
+    process.stdout.write(String(gc.pid) + ":");
+    gc.unref();
+    process.exit(0);
+  `;
+  let grandchildPid: number | undefined;
+  t.after(() => {
+    if (grandchildPid) killProcessTree(grandchildPid);
+  });
+
+  const result = await run(process.execPath, ["-e", parentScript], { timeoutMs: 10_000 });
+  const match = result.stdout.match(/^(\d+):(.*)$/);
+  if (match) grandchildPid = Number(match[1]);
+
+  assert.equal(result.code, 0);
+  assert.ok(match, `unexpected stdout: ${result.stdout}`);
+  assert.equal(match[2], "c0c1c2c3", "all chunks arriving within the quiet window must be captured");
+  assert.equal(result.truncated, true, "settling via grace while a pipe has not ended must set truncated");
 });
 
 test("run keeps stderr and a non-zero exit without throwing", async () => {
