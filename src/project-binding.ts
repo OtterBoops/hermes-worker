@@ -66,7 +66,6 @@ export const fileUriToPath = (uri: string): string => {
     // `D:` alone is drive-relative (it means the shell's cwd on D:), so a bare drive must keep its root.
     return tail ? `${drive}:${tail}` : `${drive}:\\`;
   }
-  if (/^\/\//.test(rest)) return rest.replace(/\//g, "\\");
   return isWindows ? rest.replace(/\//g, "\\") : rest;
 };
 
