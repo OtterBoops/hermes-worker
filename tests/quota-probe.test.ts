@@ -501,6 +501,50 @@ test("a quota body whose every bucket is unmeasured reports no data", async (t) 
   assert.equal(quota, null);
 });
 
+test("discoverOnPosix matches the exact pid instead of prefix-matching longer pids", { skip: process.platform === "win32" }, async (t) => {
+  const { dir, hubDir } = sandbox(t);
+  const csrfToken = "posix-exact-pid-fixture";
+
+  const unrelated = await startServer(t, (_request, response) => {
+    response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(QUOTA_BODY));
+  });
+  const target = await startServer(t, (request, response) => {
+    if (request.headers["x-codeium-csrf-token"] !== csrfToken) {
+      response.writeHead(403).end();
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(QUOTA_BODY));
+  });
+
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const pgrepPath = path.join(binDir, "pgrep");
+  const ssPath = path.join(binDir, "ss");
+  fs.writeFileSync(pgrepPath, `#!/bin/sh\necho "123 language_server --csrf_token ${csrfToken}"\n`, { mode: 0o755 });
+  fs.writeFileSync(
+    ssPath,
+    [
+      "#!/bin/sh",
+      `echo 'LISTEN 0 128 127.0.0.1:${unrelated.port} 0.0.0.0:* users:(("other-service",pid=1234,fd=5))'`,
+      `echo 'LISTEN 0 128 127.0.0.1:${target.port} 0.0.0.0:* users:(("language_server",pid=123,fd=6))'`,
+    ].join("\n") + "\n",
+    { mode: 0o755 },
+  );
+
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${savedPath ?? ""}`;
+  t.after(() => {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  });
+
+  const quota = await withoutEndpointEnv(() => probeAntigravityQuota({ hubDir, timeoutMs: 2_000 }));
+  assert.ok(quota);
+  assert.equal(quota.source, "process");
+  assert.equal(unrelated.hits(), 0, "must not probe a process whose pid merely shares a prefix");
+  assert.equal(target.hits(), 1, "must probe the exact matching pid");
+});
+
 
 const OPENCODE_USAGE = {
   usage: {

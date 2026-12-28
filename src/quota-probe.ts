@@ -346,9 +346,10 @@ const discoverOnPosix = async (budgetMs: number): Promise<DiscoveredServer | nul
   const left = deadline - Date.now();
   if (left <= 0) return null;
   const sockets = await run("ss", ["-ltnp"], { timeoutMs: left });
+  const pidPattern = new RegExp(`\\bpid=${pid}\\b`);
   const ports = sockets.stdout
     .split("\n")
-    .filter((entry) => entry.includes(`pid=${pid}`))
+    .filter((entry) => pidPattern.test(entry))
     // Field 3 of an `ss -ltnp` row is the local address, and only it carries the listening port.
     .map((entry) => Number(/:(\d+)$/.exec(entry.trim().split(/\s+/)[3] ?? "")?.[1] ?? 0))
     .filter((port) => Number.isInteger(port) && port > 0 && port < 65_536);
