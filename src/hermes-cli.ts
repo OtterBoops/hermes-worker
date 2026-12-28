@@ -427,11 +427,13 @@ const collectToolEvents = (node: unknown, sink: ToolEvent[], delegations: Set<st
   const record = node as Record<string, unknown>;
   if (record.type === "tool_use") {
     const name = String(record.name ?? "tool");
-    sink.push({ type: "tool_use", name, detail: String(record.id ?? "") });
-    if (name === DELEGATE_TOOL) delegations.add(String(record.id ?? "delegate"));
+    const toolId = record.tool_call_id ?? record.id;
+    const idText = toolId !== undefined && toolId !== null ? String(toolId) : "";
+    sink.push({ type: "tool_use", name, detail: idText });
+    if (name === DELEGATE_TOOL) delegations.add(idText || "delegate");
   } else if (record.type === "tool_result") {
-    const id = record.tool_use_id;
-    if (typeof id === "string") delegations.delete(id);
+    const id = record.tool_use_id ?? record.tool_call_id;
+    if (id !== undefined && id !== null) delegations.delete(String(id));
   }
   for (const value of Object.values(record)) {
     if (value && typeof value === "object") collectToolEvents(value, sink, delegations, depth + 1);

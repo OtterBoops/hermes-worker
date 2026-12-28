@@ -460,3 +460,43 @@ test("a previous turn's usage ledger is not read as the next turn's detach proof
   assert.equal(result.success, false);
   assert.match(result.warning ?? "", /detached early/i);
 });
+
+test("delegate_task tool_call_id is recorded and cleared on matching tool_result", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-tool-call-id-"));
+  const bin = path.join(dir, "stub-hermes.mjs");
+  fs.writeFileSync(
+    bin,
+    [
+      'const emit = (value) => console.log(JSON.stringify(value));',
+      'emit({ type: "system", session_id: "parent-call-id" });',
+      'emit({ type: "tool_use", tool_call_id: "call_abc123", name: "delegate_task", input: { tasks: [] } });',
+      'emit({ type: "tool_result", tool_call_id: "call_abc123", content: "done" });',
+      'emit({ type: "result", result: "finished", exit_code: 0 });',
+    ].join("\n"),
+    "utf8",
+  );
+  const previousBin = process.env.HERMES_BIN;
+  process.env.HERMES_BIN = bin;
+  t.after(() => {
+    if (previousBin === undefined) delete process.env.HERMES_BIN;
+    else process.env.HERMES_BIN = previousBin;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const outcome = await execHermes({
+    args: [],
+    cwd: dir,
+    timeoutSeconds: 10,
+    repoRoot: dir,
+    env: process.env,
+    subagentPollMs: 100,
+    subagentReadActivity: async () => {
+      throw new Error("subagent poller should not stay armed after tool_result");
+    },
+  });
+
+  assert.equal(outcome.state.delegations.size, 0, "matching tool_call_id result must clear the open delegation");
+  assert.deepEqual(outcome.state.toolEvents, [
+    { type: "tool_use", name: "delegate_task", detail: "call_abc123" },
+  ]);
+});
