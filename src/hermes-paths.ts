@@ -28,6 +28,7 @@ export const readHermesEnv = (name: string): string | null => {
   } catch {
     return null;
   }
+  let result: string | null = null;
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
@@ -37,9 +38,9 @@ export const readHermesEnv = (name: string): string | null => {
     if (key !== name) continue;
     // Only a matched pair is quoting: a stray quote is part of the value, not something to strip.
     const value = trimmed.slice(eq + 1).trim().replace(/^(["'])(.*)\1$/, "$2");
-    return value.length > 0 ? value : null;
+    result = value.length > 0 ? value : null;
   }
-  return null;
+  return result;
 };
 
 /**
