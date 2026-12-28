@@ -526,9 +526,9 @@ export const buildChatArgs = (options: ChatArgsOptions): string[] => {
     "--provider",
     options.provider?.trim() || readHermesConfigProvider() || DEFAULT_PROVIDER,
     "--model",
-    options.model || DEFAULT_MODEL,
+    options.model?.trim() || DEFAULT_MODEL,
     "--reasoning",
-    options.reasoning || DEFAULT_REASONING,
+    options.reasoning?.trim() || DEFAULT_REASONING,
   ];
   // No --run-budget: the gateway CLI refuses it outright (exit 2, "Unsupported gateway CLI
   // options") and points at agent.run_budget_seconds. The process timeout in execHermes

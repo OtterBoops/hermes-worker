@@ -582,6 +582,28 @@ test("a create-mode dispatch defaults the model and reasoning", () => {
   assert.equal(args[0], "chat", "with no ledger flag the subcommand leads");
 });
 
+test("a create-mode dispatch trims model and reasoning and falls back on whitespace-only values", () => {
+  const blank = buildChatArgs({
+    promptFile: "p.txt",
+    repoRoot: "w",
+    sessionName: "s",
+    model: "   ",
+    reasoning: " \t ",
+  });
+  assert.equal(flagOf(blank, "--model"), DEFAULT_MODEL);
+  assert.equal(flagOf(blank, "--reasoning"), DEFAULT_REASONING);
+
+  const padded = buildChatArgs({
+    promptFile: "p.txt",
+    repoRoot: "w",
+    sessionName: "s",
+    model: "  openrouter/free  ",
+    reasoning: "  high  ",
+  });
+  assert.equal(flagOf(padded, "--model"), "openrouter/free");
+  assert.equal(flagOf(padded, "--reasoning"), "high");
+});
+
 test("uniqueSessionTitle makes a create-mode title unique and stays inside the gateway limit", () => {
   const title = uniqueSessionTitle("[AGY] test", "20261220000824-sw0a");
   assert.equal(title, "[AGY] test #20261220000824-sw0a");
