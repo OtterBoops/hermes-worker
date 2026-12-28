@@ -386,6 +386,34 @@ test("a ledger that spells the requested model without its provider prefix is no
   assert.equal(result.modelFallback, false, "the same model under a different spelling is not a fallback");
 });
 
+test("a ledger naming a different provider with the same final segment is a fallback", async (t) => {
+  const runId = `ledger-fallback-ns-${process.pid}-${Date.now().toString(36)}`;
+  const { repo } = await makeDispatchRepo(t, {
+    usage: {
+      model: "other-vendor/free",
+      provider: "other-vendor",
+      session_id: "sess-auto-apply",
+      total_tokens: 10,
+      completed: true,
+      failed: false,
+    },
+  });
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    model: "openrouter/free",
+    prompt: "Add auto-applied.ts to the repository root.",
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.success, false, "a fallback to another provider's model must fail");
+  assert.equal(result.modelFallback, true);
+  assert.equal(result.model, "other-vendor/free");
+  assert.match(result.message, /Dispatch refused: Go allowance exhausted/);
+  assert.equal(fs.existsSync(path.join(repo, "auto-applied.ts")), false, "the fallback's work is reverted");
+});
+
 test("a ledger naming a model nobody asked for is a fallback, and reverts the checkout", async (t) => {
   const runId = `ledger-fallback-${process.pid}-${Date.now().toString(36)}`;
   const { repo } = await makeDispatchRepo(t, {
