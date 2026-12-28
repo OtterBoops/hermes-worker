@@ -819,3 +819,31 @@ test("pruneStaleRuns removes aged abandoned repo reservations and keeps live one
   assert.equal(fs.existsSync(liveLock), true, "a live worker's reservation survives pruning");
   assert.equal(fs.existsSync(deadLock), false, "an abandoned reservation is reaped");
 });
+
+test("acquireRepoReservation keeps an aged reservation when holder workerPid is still alive", async (t) => {
+  const repo = path.join(os.tmpdir(), uniqueId("repo-aged-live"));
+  const liveRunId = uniqueId("res-aged-live");
+  const contenderRunId = uniqueId("res-contender");
+  const lockPath = repoReservationPath(repo);
+  t.after(async () => {
+    await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+  });
+
+  await fsp.mkdir(RUN_STATE_DIR, { recursive: true });
+  const raw = JSON.stringify({
+    runId: liveRunId,
+    repoRoot: repo,
+    workerPid: process.pid,
+    startedAt: Date.now() - 120_000,
+  });
+  await fsp.writeFile(lockPath, raw, "utf8");
+  backdate(lockPath, 1);
+
+  const contender = await acquireRepoReservation(repo, contenderRunId);
+  assert.equal(contender.acquired, false, "an aged reservation with a live workerPid must not be evicted");
+  if (!contender.acquired) {
+    assert.equal(contender.conflict.runId, liveRunId);
+    assert.equal(contender.conflict.workerPid, process.pid);
+  }
+  assert.equal(await fsp.readFile(lockPath, "utf8"), raw, "the live holder's reservation file must remain intact");
+});

@@ -630,8 +630,7 @@ export const acquireRepoReservation = async (
       if (snapshot === null) continue;
       const holder = parseRepoReservation(snapshot.raw);
       if (holder) {
-        const abandoned =
-          !isPidAlive(holder.workerPid) || Date.now() - snapshot.mtimeMs > REPO_RESERVATION_STALE_MS;
+        const abandoned = !isPidAlive(holder.workerPid);
         if (abandoned) {
           await releaseLockFileIfMatches(lockPath, snapshot.raw);
           continue;
