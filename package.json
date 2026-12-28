@@ -1,6 +1,29 @@
 {
   "name": "hermes-worker",
   "version": "1.0.0",
+  "description": "MCP server bridging Antigravity and Hermes Agent for guarded coding, refactor, test, and audit dispatches with git-tree diff review",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "antigravity",
+    "hermes-agent",
+    "ai-agents",
+    "coding-agent",
+    "typescript",
+    "nodejs"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OtterBoops/hermes-worker.git"
+  },
+  "bugs": {
+    "url": "https://github.com/OtterBoops/hermes-worker/issues"
+  },
+  "homepage": "https://github.com/OtterBoops/hermes-worker#readme",
+  "engines": {
+    "node": ">=26.0.0"
+  },
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
