@@ -1056,13 +1056,20 @@ const usageCost = (record: Record<string, unknown>, key: string): number | null 
 };
 
 /**
- * The ledger echoes whatever the provider named itself, sometimes without the `provider/` prefix the
- * dispatch was configured with. Comparing the bare model id keeps a spelling difference from being
- * read as a fallback, which is a hard failure, while a genuinely different model still shows up.
+ * The ledger echoes whatever the provider named itself, sometimes without the leading `provider/`
+ * prefix the dispatch was configured with. Compare full trimmed/lowercased ids, and strip a
+ * leading prefix only when one side is unprefixed so two distinct namespaces with the same final
+ * segment (for example `openrouter/free` vs `other-vendor/free`) are still flagged as a fallback.
  */
 const sameModelId = (left: string, right: string): boolean => {
-  const bare = (value: string): string => value.trim().toLowerCase().split("/").pop() ?? "";
-  return left.trim().toLowerCase() === right.trim().toLowerCase() || bare(left) === bare(right);
+  const a = left.trim().toLowerCase();
+  const b = right.trim().toLowerCase();
+  if (a === b) return true;
+  const aSlash = a.indexOf("/");
+  const bSlash = b.indexOf("/");
+  if (aSlash !== -1 && bSlash === -1) return b.length > 0 && a.slice(aSlash + 1) === b;
+  if (bSlash !== -1 && aSlash === -1) return a.length > 0 && b.slice(bSlash + 1) === a;
+  return false;
 };
 
 /** Null when the run wrote no ledger: an absent report is not an attribution of "unknown model". */
