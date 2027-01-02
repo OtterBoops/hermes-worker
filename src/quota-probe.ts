@@ -338,7 +338,7 @@ const discoverOnPosix = async (budgetMs: number): Promise<DiscoveredServer | nul
   const deadline = Date.now() + budgetMs;
   const listing = await run("pgrep", ["-af", "language_server"], { timeoutMs: budgetMs });
   const line = listing.stdout.split("\n").find((entry) => entry.includes("--csrf_token")) ?? "";
-  const csrfToken = /--csrf_token[= ]+"?([^"\s]+)"?/.exec(line)?.[1] ?? "";
+  const csrfToken = /--csrf_token[= ]+(["']?)([^"'\s]+)\1/.exec(line)?.[2] ?? "";
   const pid = Number(/^(\d+)/.exec(line)?.[1] ?? 0);
   if (!csrfToken || pid <= 0) return null;
 
