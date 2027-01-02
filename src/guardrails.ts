@@ -304,7 +304,7 @@ const globSegmentToRegexSource = (pattern: string): string => {
       const close = pattern.indexOf("]", i + 1);
       if (close !== -1) {
         let body = pattern.slice(i + 1, close);
-        if (body.startsWith("!")) body = `^${body.slice(1)}`;
+        if (body.startsWith("!")) body = `^/${body.slice(1)}`;
         out += `[${body}]`;
         i = close + 1;
         continue;

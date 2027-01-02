@@ -612,3 +612,12 @@ test("a dangling in-repo symlink targeting a blocked secret path is rejected", (
   assert.equal(verdict.valid, false, "dangling symlink targeting ../.env must be blocked");
   assert.deepEqual(verdict.violations, [path.join("src", "harmless.txt")]);
 });
+
+
+test("negated glob classes cannot match path separators", () => {
+  const result = validateAllowedPaths(
+    ["src/axc.ts", "src/abc.ts", "src/a/c.ts"],
+    { allowedPaths: ["src/a[!b]c.ts"] },
+  );
+  assert.deepEqual(result.violations, ["src/abc.ts", "src/a/c.ts"]);
+});
