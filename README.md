@@ -135,8 +135,10 @@ always overrides). The active provider is auto-detected from the resumed session
   `.env` fallback only reads `OPENCODE_GO_API_KEY`), and `OPENROUTER_API_KEY` for `openrouter`.
 - Thresholds: `HERMES_MAX_MONTHLY_PACE_PCT` caps the `opencode-go` monthly pace forecast (default 110)
   and `HERMES_OPENROUTER_MIN_REMAINING_USD` sets the `openrouter` budget floor (default 0).
-- Free models (a `-free`, `:free` or `/free` suffix on `opencode-go`, `:free` or `openrouter/free` on `openrouter`) skip paid
-  pace/spend gates.
+- Free models (`free` or a `-free`, `:free` or `/free` suffix on `opencode-go`, `:free` or
+  `openrouter/free` on `openrouter`) skip paid pace/spend gates. On `opencode-go`, they bypass the
+  gate immediately; on `openrouter`, they still enforce `free_model_daily_requests` when reported
+  and refuse the dispatch once `remaining` hits `0` unless `ignoreQuotaPace: true` is set.
 
 ## Requirements
 
