@@ -352,7 +352,11 @@ const compileAllowedPathMatcher = (rawPattern: string): ((file: string) => boole
     return null;
   }
   if (GLOB_META.test(posix)) {
-    const source = `^${globSegmentToRegexSource(posix)}$`;
+    // Match the non-glob directory/prefix semantics so patterns like `packages/*/`
+    // and `packages/{a,b}` allow files inside the matched directories.
+    const pattern = hasTrailingSlash ? posix.slice(0, -1) : posix;
+    const suffix = hasTrailingSlash ? "/.*" : "(?:/.*)?";
+    const source = `^${globSegmentToRegexSource(pattern)}${suffix}$`;
     let regex: RegExp;
     try {
       regex = new RegExp(source, isWindows ? "i" : "");
