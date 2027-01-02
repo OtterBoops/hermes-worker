@@ -17,6 +17,7 @@ import {
   isOpenCodeFreeModel,
   isOpenRouterFreeModel,
   openCodeGoProvider,
+  POWERSHELL_DISCOVERY,
   probeAntigravityQuota,
   probeOpenCodeQuota,
   probeOpenRouterKey,
@@ -921,4 +922,27 @@ test("readHermesConfigProvider reads active model.provider and ignores comments"
   );
   assert.equal(readHermesConfigProvider(configPath), "openrouter");
   assert.equal(readHermesConfigProvider(path.join(dir, "missing.yaml")), null);
+});
+
+test("POWERSHELL_DISCOVERY strips single and double quotes from --csrf_token", () => {
+  const match = /\[regex\]::Match\(\$p\.CommandLine, '((?:[^']|'')+)'\)\.Groups\[1\]\.Value/.exec(
+    POWERSHELL_DISCOVERY,
+  );
+  assert.ok(match, "expected single-quoted regex literal in POWERSHELL_DISCOVERY");
+  // PowerShell escapes a literal single quote inside single-quoted strings by doubling it.
+  const pattern = new RegExp(match[1].replace(/''/g, "'"));
+
+  const cases = [
+    ["language_server.exe --csrf_token my-token", "my-token"],
+    ["language_server.exe --csrf_token=my-token", "my-token"],
+    ['language_server.exe --csrf_token "my-token"', "my-token"],
+    ['language_server.exe --csrf_token="my-token"', "my-token"],
+    ["language_server.exe --csrf_token 'my-token'", "my-token"],
+    ["language_server.exe --csrf_token='my-token'", "my-token"],
+    ["language_server.exe --csrf_token 'abc-123' --port 9000", "abc-123"],
+  ] as const;
+
+  for (const [commandLine, expected] of cases) {
+    assert.equal(pattern.exec(commandLine)?.[1], expected, commandLine);
+  }
 });
