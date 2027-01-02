@@ -12,6 +12,7 @@ import {
   isBlockedRelativePath,
   normalizeGuardrailPath,
   scanPromptForSecrets,
+  validateAllowedPathPatterns,
   validateAllowedPaths,
   validateModifiedFiles,
 } from "./guardrails.js";
@@ -42,6 +43,7 @@ import {
   readConversationSession,
   readRunState,
   runLogPath,
+  updateRunState,
   writeConversationSession,
   writeRunState,
   type ConversationSessionRecord,
@@ -739,14 +741,35 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
     let timedOut = false;
     let spawnError: string | null = null;
     let settled = false;
+    let exited = false;
     let exitCode: number | null = null;
     let graceTimer: NodeJS.Timeout | null = null;
+    let graceImmediate: NodeJS.Immediate | null = null;
     // The gateway writes gateway_runtime as turn 1 gets under way, so a single probe can land
     // before the row exists. A few bounded probes cover that window without polling forever.
     let fallbackProbes = 0;
     let probeInFlight = false;
     let turnOneSeen = false;
     let abortedFallback = false;
+
+    const clearGrace = (): void => {
+      if (graceTimer !== null) clearTimeout(graceTimer);
+      if (graceImmediate !== null) clearImmediate(graceImmediate);
+      graceTimer = graceImmediate = null;
+    };
+
+    const armExitGrace = (): void => {
+      if (settled || !exited) return;
+      clearGrace();
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        // Defer settling past the I/O poll phase so buffered final result frames are read first.
+        graceImmediate = setImmediate(() => {
+          graceImmediate = null;
+          settle(exitCode);
+        });
+      }, EXIT_GRACE_MS);
+    };
 
     // Inactivity timer rather than a hard wall-clock cap: reset on every stdout/stderr chunk so
     // long active runs never get killed mid-flight, while silent subagent waits still get the full
@@ -820,6 +843,7 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
       resetTimer();
+      armExitGrace();
       buffer += chunk;
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? "";
@@ -850,6 +874,7 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
       resetTimer();
+      armExitGrace();
       stderr += chunk;
       if (stderr.length > 40_000) stderr = stderr.slice(-40_000);
       stderrBuffer += chunk;
@@ -874,8 +899,7 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
       if (killFallback !== null) clearTimeout(killFallback);
       killFallback = null;
       subagents.stop();
-      if (graceTimer !== null) clearTimeout(graceTimer);
-      graceTimer = null;
+      clearGrace();
       // Same as run(): a grandchild holding the inherited pipes must not keep this process alive.
       child.stdout?.destroy();
       child.stderr?.destroy();
@@ -893,11 +917,12 @@ export const execHermes = (options: ExecHermesOptions): Promise<HermesRun> =>
     };
 
     // A detached grandchild that inherited the pipes keeps 'close' from ever firing, so the run
-    // would outlive its own timeout: exit is the proof the child itself is done.
+    // would outlive its own timeout: exit is the proof the child itself is done, with a grace
+    // window reset on incoming pipe data so buffered final frames drain before pipes are destroyed.
     child.on("exit", (code: number | null) => {
       exitCode = code;
-      if (settled) return;
-      graceTimer = setTimeout(() => settle(code), EXIT_GRACE_MS);
+      exited = true;
+      armExitGrace();
     });
 
     child.on("close", (code: number | null) => settle(code ?? exitCode));
@@ -2202,15 +2227,44 @@ const formatActiveRunConflictError = (conflict: RunState, repoRoot: string): str
   return (
     `Refused to dispatch: checkout '${repoRoot}' already has an active run ` +
     `(runId=${conflict.runId}, runHandle=${conflictHandle}, ${sessionDetail}). ` +
-    `Wait for it with: ${conflictWaitCommand} — or cancel it with: ` +
+    `Wait for it with: ${conflictWaitCommand} - or cancel it with: ` +
     `hermes_worktree_action action=cancel runHandle=${conflictHandle} cwd=${JSON.stringify(repoRoot)}.`
   );
+};
+
+const mergeTurnTokens = (
+  accumulated: Record<string, unknown> | null,
+  next: Record<string, unknown> | null,
+): Record<string, unknown> | null => {
+  if (!next) return accumulated;
+  if (!accumulated) return { ...next };
+  const merged: Record<string, unknown> = { ...accumulated };
+  for (const [key, value] of Object.entries(next)) {
+    const existing = merged[key];
+    if (
+      typeof value === "number" &&
+      Number.isFinite(value) &&
+      typeof existing === "number" &&
+      Number.isFinite(existing)
+    ) {
+      merged[key] = existing + value;
+    } else {
+      merged[key] = value;
+    }
+  }
+  return merged;
 };
 
 export const dispatchHermesTask = async (options: DispatchOptions): Promise<DispatchOutcome> => {
   const scan = scanPromptForSecrets(options.prompt);
   if (!scan.safe) {
     throw new Error(`Refused to dispatch: ${scan.reason}. Remove the credential and retry.`);
+  }
+  const allowedCheck = validateAllowedPathPatterns(options.allowedPaths);
+  if (!allowedCheck.valid) {
+    throw new Error(
+      `Refused to dispatch: invalid allowedPaths pattern(s): ${allowedCheck.invalid.join(", ")}.`,
+    );
   }
 
   const quotaGateEnabled = resolveQuotaGateEnabled(options);
@@ -2309,7 +2363,8 @@ const dispatchReservedTask = async (
       ? await sessionProbe(resumeTarget, repoRoot).catch(() => null)
       : null;
     const effectiveProvider = resumedInfo?.provider?.trim() || configuredProvider;
-    const effectiveModel = options.model ?? resumedInfo?.model ?? undefined;
+    const effectiveModel =
+      (resumeTarget ? resumedInfo?.model : undefined) ?? (options.model?.trim() || undefined);
     await enforceProviderQuotaGate(effectiveProvider, {
       model: effectiveModel,
       quotaProbe: options.quotaProbe,
@@ -2324,24 +2379,34 @@ const dispatchReservedTask = async (
   const hooksRootBefore = hooksDir ? pathIdentity(hooksDir) : null;
   const gitConfigPath = await resolveGitConfigPath(repoRoot);
   const gitConfigBefore = gitConfigPath ? readHookFile(gitConfigPath) : null;
-  const emptyHooksDir = path.join(os.tmpdir(), "hermes-worker-empty-hooks", runId);
-  const usageFile = path.join(os.tmpdir(), `hermes-usage-${runId}.json`);
-  const promptFile = path.join(os.tmpdir(), `hermes-prompt-${runId}.txt`);
+  // Private per-run mkdtemp dir so prompt text, usage ledger and empty hooks dir are never placed
+  // at predictable shared paths inside os.tmpdir().
+  const runTempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "hermes-worker-dispatch-"));
+  const emptyHooksDir = path.join(runTempDir, "empty-hooks");
+  const usageFile = path.join(runTempDir, "usage.json");
+  const promptFile = path.join(runTempDir, "prompt.txt");
   const runEnv = sandboxedGitEnv(process.env, emptyHooksDir, repoRoot);
-  await fsp.mkdir(emptyHooksDir, { recursive: true }).catch(() => undefined);
-
-  // The baseline is the checkout as it stands now, as a tree object: the run edits these very files,
-  // so this is the only record of what Antigravity's tree looked like before Hermes touched it.
-  const baseline = await captureWorkingTreeSnapshot(repoRoot);
+  let baseline: TreeSnapshot;
+  let statusBefore: Set<string>;
+  let blockedBefore: Map<string, string>;
+  try {
+    await fsp.mkdir(emptyHooksDir, { recursive: true });
+    // The baseline is the checkout as it stands now, as a tree object: the run edits these very files,
+    // so this is the only record of what Antigravity's tree looked like before Hermes touched it.
+    baseline = await captureWorkingTreeSnapshot(repoRoot);
+    // Ignored entries are invisible to a diff, so the guard compares listings instead of trees.
+    statusBefore = new Set(await statusEntries(repoRoot));
+    // A blocked path that was already in the checkout may show the same status line afterwards, so its
+    // bytes are fingerprinted before the run and compared once it ends.
+    blockedBefore = fingerprintBlockedPaths(
+      repoRoot,
+      new Set([...posixPaths(baseline.skipped), ...statusPaths(statusBefore)]),
+    );
+  } catch (setupError) {
+    await fsp.rm(runTempDir, { recursive: true, force: true }).catch(() => undefined);
+    throw setupError;
+  }
   const baselineTreeSha = baseline.treeSha;
-  // Ignored entries are invisible to a diff, so the guard compares listings instead of trees.
-  const statusBefore = new Set(await statusEntries(repoRoot));
-  // A blocked path that was already in the checkout may show the same status line afterwards, so its
-  // bytes are fingerprinted before the run and compared once it ends.
-  const blockedBefore = fingerprintBlockedPaths(
-    repoRoot,
-    new Set([...posixPaths(baseline.skipped), ...statusPaths(statusBefore)]),
-  );
 
   const initialTreeSha = remembered?.initialTreeSha ?? baselineTreeSha;
   const previousAfterTreeSha = remembered?.lastAfterTreeSha ?? null;
@@ -2438,6 +2503,16 @@ const dispatchReservedTask = async (
       let verificationRan = false;
       /** A process that never started has no exit code, so its failure is named separately. */
       let spawnFailure: string | null = null;
+      const trimmedRequestedModel = options.model?.trim() || null;
+      const allToolEvents: ToolEvent[] = [];
+      let accumulatedTokens: Record<string, unknown> | null = null;
+      let totalDurationMs = 0;
+      let hasDuration = false;
+      let totalCostUsd: number | null = null;
+      let sawUsageReport = false;
+      let lastUsageReport: UsageReport | null = null;
+      let fallbackUsageReport: UsageReport | null = null;
+      let anyTurnFallback = false;
       /** One verdict at every point a cancel is noticed: the canceller owns the revert, not this loop. */
       const cancelled = (): DispatchResult => {
         result.cancelled = true;
@@ -2474,13 +2549,14 @@ const dispatchReservedTask = async (
           }
         }
 
-        await fsp.writeFile(promptFile, promptText, "utf8");
+        await fsp.writeFile(promptFile, promptText, { encoding: "utf8", mode: 0o600 });
         // Each turn writes its own ledger: one left from the previous turn would be read as this
         // turn's attribution and as proof it finished rather than detached.
         await fsp.rm(usageFile, { force: true }).catch(() => undefined);
         // The session probe above awaited the store: a cancel that arrived during it has already
         // reverted the checkout, so the turn must not spawn into it.
         if (isRunCancelled(runId)) return cancelled();
+        const turnIsResumed = Boolean(sessionId);
         const args = buildChatArgs({
           promptFile,
           repoRoot,
@@ -2508,8 +2584,8 @@ const dispatchReservedTask = async (
             if (!startLogged) {
               startLogged = true;
               runLog?.write([
-                `[Hermes:Start] model=${options.model ?? DEFAULT_MODEL} ` +
-                  `reasoning=${options.reasoning ?? DEFAULT_REASONING} session=${reported}`,
+                `[Hermes:Start] model=${trimmedRequestedModel ?? DEFAULT_MODEL} ` +
+                  `reasoning=${options.reasoning?.trim() || DEFAULT_REASONING} session=${reported}`,
               ]);
             }
             if (!clampProbeStarted) {
@@ -2531,13 +2607,31 @@ const dispatchReservedTask = async (
         await publishChildPid(null);
         if (isRunCancelled(runId)) return cancelled();
 
+        const turnUsage = readUsageReport(usageFile);
+        if (turnUsage) {
+          sawUsageReport = true;
+          lastUsageReport = turnUsage;
+          if (turnUsage.costUsd !== null) {
+            totalCostUsd = (totalCostUsd ?? 0) + turnUsage.costUsd;
+          }
+        }
+        allToolEvents.push(...execution.state.toolEvents);
+        const turnTokens = turnUsage?.tokens
+          ? { ...(execution.state.tokens ?? {}), ...turnUsage.tokens }
+          : execution.state.tokens;
+        accumulatedTokens = mergeTurnTokens(accumulatedTokens, turnTokens);
+        if (typeof execution.state.durationMs === "number" && Number.isFinite(execution.state.durationMs)) {
+          totalDurationMs += execution.state.durationMs;
+          hasDuration = true;
+        }
+
         turnFailed = runFailure(execution).failed;
         result.timedOut = execution.timedOut;
         result.exitCode = runFailure(execution).exitCode;
         result.summary = execution.state.text;
-        result.toolEvents = execution.state.toolEvents;
-        result.tokens = execution.state.tokens;
-        result.durationMs = execution.state.durationMs;
+        result.toolEvents = allToolEvents;
+        result.tokens = accumulatedTokens;
+        result.durationMs = hasDuration ? totalDurationMs : null;
         result.error = execution.state.error ?? execution.spawnError;
         spawnFailure = execution.spawnError;
 
@@ -2545,14 +2639,26 @@ const dispatchReservedTask = async (
         afterTreeSha = (await captureWorkingTreeSnapshot(repoRoot)).treeSha;
         result.afterTreeSha = afterTreeSha;
 
+        // If a fresh turn's ledger already proves a fallback model answered, stop the verify loop
+        // immediately rather than deleting its ledger on the next turn.
+        if (
+          !turnIsResumed &&
+          turnUsage !== null &&
+          turnUsage.model !== null &&
+          !sameModelId(turnUsage.model, trimmedRequestedModel ?? DEFAULT_MODEL)
+        ) {
+          anyTurnFallback = true;
+          fallbackUsageReport = turnUsage;
+          break;
+        }
+
         // Detect early CLI client detach: `hermes.exe` exited without emitting a terminal `result`
         // frame while the Gateway session or delegated subagents may still be running. Skip
         // verifyCommand so we never run builds/tests mid-write or mask the detach behind a verify error.
         if (!execution.timedOut && !execution.abortedFallback && !execution.spawnError && !execution.state.resultSeen) {
-          const usageNow = readUsageReport(usageFile);
           const probeNow = sessionId ? await sessionProbe(sessionId, repoRoot).catch(() => null) : null;
           const liveSubagents = Math.max(probeNow?.activeSubagents ?? 0, execution.state.delegations.size);
-          if (liveSubagents > 0 || (usageNow === null && execution.state.toolEvents.length > 0 && !execution.state.isError)) {
+          if (liveSubagents > 0 || (turnUsage === null && execution.state.toolEvents.length > 0 && !execution.state.isError)) {
             result.detached = true;
             result.activeSubagents = liveSubagents;
             turnFailed = true;
@@ -2721,12 +2827,11 @@ const dispatchReservedTask = async (
       // The native usage ledger is authoritative for the turn that was billed; the session row is
       // only a fallback because the gateway writes it asynchronously and a settling run can be
       // missing. Both travel through Hermes' own code, never through a second sqlite reader.
-      const usage = readUsageReport(usageFile);
+      const usage = fallbackUsageReport ?? lastUsageReport ?? readUsageReport(usageFile);
       const sessionRow = result.sessionId ? await readSessionAfterRun(result.sessionId, repoRoot) : null;
       if (sessionRow) result.reasoning = sessionRow.reasoning;
-      if (usage?.tokens) result.tokens = { ...(result.tokens ?? {}), ...usage.tokens };
       // A present ledger carries a verdict on cost even when that verdict is "unknown" (null).
-      if (usage) result.costUsd = usage.costUsd;
+      if (sawUsageReport || usage) result.costUsd = totalCostUsd ?? usage?.costUsd ?? null;
 
       let attributionUnknown = false;
       const attributedModel = usage?.model ?? sessionRow?.model ?? null;
@@ -2736,10 +2841,15 @@ const dispatchReservedTask = async (
       warnOnClampedReasoning(sessionRow);
 
       const isResumed = Boolean(resumeTarget) && !result.sessionRotated;
-      const requestedModel = options.model || (isResumed ? (sessionRow?.model ?? usage?.model ?? DEFAULT_MODEL) : DEFAULT_MODEL);
+      // A resumed session ignores options.model (buildChatArgs omits --model on resume), so compare
+      // against the session's own pinned model instead of a caller-supplied override.
+      const requestedModel = isResumed
+        ? (sessionRow?.model ?? usage?.model ?? DEFAULT_MODEL)
+        : (trimmedRequestedModel ?? DEFAULT_MODEL);
       // A fallback is either explicit in the session's routing record, or proven by the ledger
       // naming a model nobody asked for. An absent ledger proves nothing in either direction.
       const fallbackProven =
+        anyTurnFallback ||
         sessionRow?.fallbackActive === true ||
         (usage !== null && usage.model !== null && !sameModelId(usage.model, requestedModel));
       result.modelFallback = result.abortedFallback || fallbackProven;
@@ -2828,9 +2938,7 @@ const dispatchReservedTask = async (
       // Closed before the state file is published: the wait CLI flushes what is on disk when it
       // sees `completed`, so an unclosed stream would truncate the tail.
       await runLog?.close().catch(() => undefined);
-      await fsp.rm(promptFile, { force: true }).catch(() => undefined);
-      await fsp.rm(emptyHooksDir, { recursive: true, force: true }).catch(() => undefined);
-      await fsp.rm(usageFile, { force: true }).catch(() => undefined);
+      await fsp.rm(runTempDir, { recursive: true, force: true }).catch(() => undefined);
       try {
         result.pendingWrites = await collectNewPendingWrites(before);
       } catch {
@@ -2896,15 +3004,17 @@ const dispatchReservedTask = async (
     await clearConversationSession(conversationId, repoRoot).catch(() => undefined);
   };
 
-  // State writes go through one queue: the `running` record can never land after the completion
-  // record and resurrect a finished run.
+  // State writes go through one queue AND a per-run file lock: a `running` or `childPid` write
+  // can never land after a concurrent `cancel` settled the record and resurrect a finished run.
   let stateQueue: Promise<void> = Promise.resolve();
   const publish = (state: RunState): Promise<void> => {
     stateQueue = stateQueue.then(async () => {
-      // One-way: a cancel settles the record from another process, and a queued `running` write
-      // landing afterwards would restore a run a cancel has already reverted.
-      if (state.status === "running" && readRunState(runId)?.status === "completed") return;
-      await writeRunState(state).catch(() => undefined);
+      await updateRunState(runId, (current) => {
+        // One-way: a cancel settles the record from another process, and a queued `running` write
+        // landing afterwards would restore a run a cancel has already reverted.
+        if (state.status === "running" && current?.status === "completed") return null;
+        return state;
+      }).catch(() => undefined);
     });
     return stateQueue;
   };
@@ -2940,12 +3050,18 @@ const dispatchReservedTask = async (
     // already terminal, so the child that just started must not run against a reverted checkout.
     if (pid !== null && isRunCancelled(runId)) killProcessTree(pid);
     stateQueue = stateQueue.then(async () => {
-      const current = readRunState(runId);
-      if (!current) return;
-      await writeRunState({ ...current, childPid: pid ?? undefined }).catch(() => undefined);
+      await updateRunState(runId, (current) => {
+        if (!current) return null;
+        return { ...current, childPid: pid ?? undefined };
+      }).catch(() => undefined);
     });
     return stateQueue;
   };
+
+  // Publish the initial running record and release the repo reservation BEFORE starting the
+  // pipeline so childPid/sessionId callbacks always find the record on disk.
+  await publish(runningState());
+  await releaseReservation();
 
   const completion: Promise<DispatchResult> = (async () => {
     const settled = await runPipeline().catch(
@@ -2979,13 +3095,11 @@ const dispatchReservedTask = async (
     return settled;
   })();
 
-  await publish(runningState());
-  await releaseReservation();
-
   const raced = await raceFastWait(completion, fastWaitSeconds);
   if (raced.done) {
-    // Keep the run record when changes landed in the checkout so action=discard can revert them.
-    if (!raced.value.changesKept) {
+    // Keep the run record when changes landed in the checkout (for action=discard) or when the run
+    // was cancelled (so cancel retry and isRunCancelled still see the terminal record).
+    if (!raced.value.changesKept && !raced.value.cancelled) {
       await clearRunState(runId).catch(() => undefined);
     }
     return raced.value;
@@ -3301,19 +3415,21 @@ export const manageWorktree = async (options: {
     // this record when the child's close event lands, and a record written afterwards would arrive
     // too late to stop it from spawning the next turn.
     if (activeRun) {
-      // Re-read for the child handle: the pipeline may have published a verification pid since this
-      // call started, and overwriting it would hide the process the kill below is aiming at.
-      const settled = readRunState(runId) ?? activeRun;
-      cancelSessionId = typeof settled.sessionId === "string" && settled.sessionId ? settled.sessionId : null;
-      await writeRunState({
-        ...settled,
-        status: "completed",
-        result: {
-          success: false,
-          cancelled: true,
-          message: "Cancelled: the run's process tree was stopped.",
-          timedOut: false,
-        },
+      // Lock the per-run record so a concurrent publishChildPid cannot clobber the terminal
+      // cancelled state, while preserving any childPid the pipeline just published.
+      await updateRunState(runId, (current) => {
+        const settled = current ?? activeRun;
+        cancelSessionId = typeof settled.sessionId === "string" && settled.sessionId ? settled.sessionId : null;
+        return {
+          ...settled,
+          status: "completed",
+          result: {
+            success: false,
+            cancelled: true,
+            message: "Cancelled: the run's process tree was stopped.",
+            timedOut: false,
+          },
+        };
       }).catch(() => undefined);
     }
 
@@ -3416,15 +3532,16 @@ export const manageWorktree = async (options: {
       const hasRemainingChanges = nextAfterTreeSha !== baselineTreeSha;
 
       if (hasRemainingChanges) {
-        const latest = readRunState(runId) ?? activeRun;
-        if (latest) {
+        await updateRunState(runId, (current) => {
+          const latest = current ?? activeRun;
+          if (!latest) return null;
           const prevResult =
             latest.result && typeof latest.result === "object"
               ? { ...(latest.result as Record<string, unknown>) }
               : {};
           delete prevResult.diff;
           delete prevResult.diffTruncated;
-          await writeRunState({
+          return {
             ...latest,
             result: {
               ...prevResult,
@@ -3432,8 +3549,8 @@ export const manageWorktree = async (options: {
               diffStats: nextDiffStats,
               modifiedFiles: nextDiffStats.files.map((file) => file.path),
             },
-          }).catch(() => undefined);
-        }
+          };
+        }).catch(() => undefined);
         return {
           success: true,
           runId,
@@ -3478,16 +3595,17 @@ export const manageWorktree = async (options: {
     if (options.action === "cancel") {
       // Keep the settled cancelled record so isRunCancelled() still sees it, while pinning
       // afterTreeSha to baselineTreeSha so a repeat cancel cannot snapshot/wipe later user edits.
-      const latest = readRunState(runId) ?? activeRun;
-      if (latest) {
+      await updateRunState(runId, (current) => {
+        const latest = current ?? activeRun;
+        if (!latest) return null;
         const prevResult =
           latest.result && typeof latest.result === "object" ? (latest.result as Record<string, unknown>) : {};
-        await writeRunState({
+        return {
           ...latest,
           status: "completed",
           result: { ...prevResult, cancelled: true, afterTreeSha: baselineTreeSha },
-        }).catch(() => undefined);
-      }
+        };
+      }).catch(() => undefined);
     } else {
       await clearRunState(runId).catch(() => undefined);
     }

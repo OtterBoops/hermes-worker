@@ -87,6 +87,7 @@ test("manageWorktree refuses handles that are not a run handle", async (t) => {
 test("a created session is named with the run id so a reused name cannot attach to an old session", async (t) => {
   const runId = `title-${process.pid}-${Date.now().toString(36)}`;
   const { repo, callsPath } = await makeDispatchRepo(t);
+  t.after(() => clearRunState(runId));
   const result = (await dispatchHermesTask({
     cwd: repo,
     prompt: "Add auto-applied.ts.",

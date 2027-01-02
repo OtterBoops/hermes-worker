@@ -8,6 +8,7 @@ import {
   WORKER_BOUNDARY,
   injectWorkerBoundary,
   scanPromptForSecrets,
+  validateAllowedPathPatterns,
   validateAllowedPaths,
   validateModifiedFiles,
 } from "../src/guardrails.js";
@@ -587,4 +588,27 @@ test("injectWorkerBoundary states readOnly and allowedPaths contracts upfront an
 
   const emptyScoped = injectWorkerBoundary(prompt, { allowedPaths: [] });
   assert.ok(emptyScoped.includes("No paths are permitted for modification"));
+});
+
+test("validateAllowedPaths fails closed without throwing on invalid bracket globs and validateAllowedPathPatterns rejects them", () => {
+  const check = validateAllowedPathPatterns(["src/[z-a].ts", "src/[9-0].ts", "src/*.ts"]);
+  assert.equal(check.valid, false);
+  assert.deepEqual(check.invalid, ["src/[z-a].ts", "src/[9-0].ts"]);
+
+  const verdict = validateAllowedPaths(["src/a.ts"], { allowedPaths: ["src/[z-a].ts"] });
+  assert.equal(verdict.valid, false);
+  assert.deepEqual(verdict.violations, ["src/a.ts"]);
+});
+
+test("a dangling in-repo symlink targeting a blocked secret path is rejected", (t) => {
+  const inside = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-guard-dangling-secret-"));
+  t.after(() => fs.rmSync(inside, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(inside, "src"), { recursive: true });
+
+  const envLink = path.join(inside, "src", "harmless.txt");
+  if (!linkFile(path.join("..", ".env"), envLink)) return;
+
+  const verdict = validateModifiedFiles([path.join("src", "harmless.txt")], inside);
+  assert.equal(verdict.valid, false, "dangling symlink targeting ../.env must be blocked");
+  assert.deepEqual(verdict.violations, [path.join("src", "harmless.txt")]);
 });

@@ -527,3 +527,108 @@ test("dispatchHermesTask quota gate is opt-in and can still be bypassed with ign
     /not (?:inside )?a git repository/i,
   );
 });
+
+test("dispatchHermesTask rejects malformed allowedPaths globs before touching git or Hermes", async (t) => {
+  const notARepo = fs.mkdtempSync(path.join(os.tmpdir(), "hw-bad-glob-"));
+  t.after(() => fs.rmSync(notARepo, { recursive: true, force: true }));
+
+  await assert.rejects(
+    () =>
+      dispatchHermesTask({
+        cwd: notARepo,
+        prompt: "Edit src.",
+        allowedPaths: ["src/[z-a].ts"],
+      }),
+    /Refused to dispatch: invalid allowedPaths pattern\(s\): src\/\[z-a\]\.ts/,
+  );
+});
+
+test("passing options.model on a resumed session or whitespace model on a fresh session does not false-flag fallback", async (t) => {
+  const stamp = `${process.pid}-${Date.now().toString(36)}`;
+  const conversationId = `conv-model-resume-${stamp}`;
+  const run1 = `mres1-${stamp}`;
+  const run2 = `mres2-${stamp}`;
+  const run3 = `mws-${stamp}`;
+  const { repo, home, callsPath } = await makeDispatchRepo(t, { sessionId: "sess-mres" });
+  rearmStub(turnStub("sess-mres", home, callsPath));
+  process.env.HERMES_HOME = home;
+  t.after(async () => {
+    await clearConversationSession(conversationId, repo);
+    await clearRunState(run1);
+    await clearRunState(run2);
+    await clearRunState(run3);
+  });
+
+  const first = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Create turn-1.ts.",
+    conversationId,
+    runId: run1,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+  assert.equal(first.success, true, first.message);
+
+  // Resuming with a different options.model must not falsely trigger fallback (resume ignores --model).
+  const second = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Create turn-2.ts.",
+    conversationId,
+    model: "some-other-model",
+    runId: run2,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+  assert.equal(second.success, true, second.message);
+  assert.equal(second.modelFallback, false);
+  assert.deepEqual(second.modifiedFiles, ["turn-2.ts"]);
+
+  // Whitespace-only model on a fresh session trims to DEFAULT_MODEL without false fallback.
+  const fresh = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Fresh run with whitespace model.",
+    model: "   ",
+    runId: run3,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+  assert.equal(fresh.success, true, fresh.message);
+  assert.equal(fresh.modelFallback, false);
+});
+
+test("multi-turn verifyCommand accumulates toolEvents, tokens, durationMs and costUsd across turns", async (t) => {
+  const stamp = `${process.pid}-${Date.now().toString(36)}`;
+  const runId = `accum-${stamp}`;
+  const { repo, home, callsPath } = await makeDispatchRepo(t, { sessionId: "sess-accum" });
+  rearmStub({
+    sessionId: "sess-accum",
+    emitToolCalls: true,
+    writeUsage: {
+      session_id: "sess-accum",
+      model: DEFAULT_MODEL,
+      provider: "opencode-go",
+      input_tokens: 100,
+      output_tokens: 20,
+      total_tokens: 120,
+      estimated_cost_usd: 0.001,
+      failed: false,
+    },
+    payload: verifyPayload(home),
+    argvLog: callsPath,
+  });
+  process.env.HERMES_HOME = home;
+  writeVerifyScript(repo);
+  t.after(() => clearRunState(runId));
+
+  const result = (await dispatchHermesTask({
+    cwd: repo,
+    prompt: "Write out.txt so that the verification passes.",
+    verifyCommand: "node verify.mjs",
+    maxTurns: 3,
+    runId,
+    fastWaitSeconds: 120,
+  })) as DispatchResult;
+
+  assert.equal(result.success, true, result.message);
+  assert.equal(result.turns, 2);
+  assert.equal(result.toolEvents.length, 2, "toolEvents from both turns are preserved");
+  assert.equal((result.tokens as Record<string, number> | null)?.total, 240, "tokens sum across both turns");
+  assert.equal(result.costUsd, 0.002, "costUsd sums across both turns");
+});

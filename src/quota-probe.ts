@@ -294,7 +294,7 @@ const hubDirOf = (options: QuotaProbeOptions): string =>
 const POWERSHELL_DISCOVERY = [
   "$p = Get-CimInstance Win32_Process -Filter \"Name LIKE 'language_server%.exe'\" | Where-Object { $_.CommandLine -match '--csrf_token' } | Select-Object -First 1",
   "if (-not $p) { exit 0 }",
-  "$token = [regex]::Match($p.CommandLine, '--csrf_token[= ]+([^ ]+)').Groups[1].Value",
+  "$token = [regex]::Match($p.CommandLine, '--csrf_token[= ]+\"?([^\" ]+)\"?').Groups[1].Value",
   "if (-not $token) { exit 0 }",
   "Write-Output ('CSRF=' + $token)",
   "$ports = @()",
@@ -338,7 +338,7 @@ const discoverOnPosix = async (budgetMs: number): Promise<DiscoveredServer | nul
   const deadline = Date.now() + budgetMs;
   const listing = await run("pgrep", ["-af", "language_server"], { timeoutMs: budgetMs });
   const line = listing.stdout.split("\n").find((entry) => entry.includes("--csrf_token")) ?? "";
-  const csrfToken = /--csrf_token[= ](\S+)/.exec(line)?.[1] ?? "";
+  const csrfToken = /--csrf_token[= ]+"?([^"\s]+)"?/.exec(line)?.[1] ?? "";
   const pid = Number(/^(\d+)/.exec(line)?.[1] ?? 0);
   if (!csrfToken || pid <= 0) return null;
 

@@ -28,6 +28,7 @@ import {
   repoReservationPath,
   runLogPath,
   runStatePath,
+  updateRunState,
   writeConversationSession,
   writeRunState,
   type ConversationSessionRecord,
@@ -846,4 +847,35 @@ test("acquireRepoReservation keeps an aged reservation when holder workerPid is 
     assert.equal(contender.conflict.workerPid, process.pid);
   }
   assert.equal(await fsp.readFile(lockPath, "utf8"), raw, "the live holder's reservation file must remain intact");
+});
+
+test("updateRunState serializes concurrent mutations so childPid updates cannot clobber a cancelled state", async (t) => {
+  const runId = uniqueId("update-race");
+  t.after(() => clearRunState(runId));
+
+  await writeRunState({
+    status: "running",
+    runId,
+    sessionName: "race",
+    startedAt: Date.now(),
+    workerPid: process.pid,
+  });
+
+  await Promise.all([
+    updateRunState(runId, (current) =>
+      current
+        ? {
+            ...current,
+            status: "completed",
+            result: { success: false, cancelled: true },
+          }
+        : null,
+    ),
+    updateRunState(runId, (current) => (current ? { ...current, childPid: 99999 } : null)),
+  ]);
+
+  const final = readRunState(runId);
+  assert.equal(final?.status, "completed");
+  assert.equal((final?.result as { cancelled?: boolean } | undefined)?.cancelled, true);
+  assert.equal(final?.childPid, 99999);
 });

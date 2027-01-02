@@ -45,6 +45,7 @@ import {
 test("a dispatch edits the checkout itself and reports its tree boundary", async (t) => {
   const runId = `checkout-${process.pid}-${Date.now().toString(36)}`;
   const { repo, callsPath } = await makeDispatchRepo(t);
+  t.after(() => clearRunState(runId));
   const baselineExpected = await captureWorkingTreeSnapshot(repo);
   const head = await headSha(repo);
 
@@ -94,6 +95,7 @@ test("a dispatch edits the checkout itself and reports its tree boundary", async
 test("the caller's own uncommitted work is not attributed to the run", async (t) => {
   const runId = `dirty-${process.pid}-${Date.now().toString(36)}`;
   const { repo } = await makeDispatchRepo(t);
+  t.after(() => clearRunState(runId));
   fs.writeFileSync(path.join(repo, "README.md"), "# fixture\n\nlocal note\n", "utf8");
   fs.writeFileSync(path.join(repo, "caller.ts"), "export const caller = 1;\n", "utf8");
 

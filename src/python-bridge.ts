@@ -10,6 +10,7 @@ import { hermesAgentRoot, hermesHome, resolveHermesPython } from "./hermes-paths
  * stdout carries import noise and must not be parsed.
  */
 const BRIDGE_SCRIPT = String.raw`
+import inspect
 import json
 import os
 import re
@@ -116,11 +117,22 @@ def _over_budget(entries, limit):
     return "would put memory at {:,}/{:,} chars".format(len(ENTRY_DELIMITER.join(entries)), limit)
 
 
-def _walk(ops, working, budget):
+def _call_patch_entry(entry, old_text, content, *, singleton=False, hidden=None):
+    params = inspect.signature(_patch_entry).parameters
+    kwargs = {}
+    if "singleton" in params:
+        kwargs["singleton"] = singleton
+    if "hidden" in params:
+        kwargs["hidden"] = set() if hidden is None else hidden
+    return _patch_entry(entry, old_text, content, **kwargs)
+
+
+def _walk(ops, working, budget, hidden=None):
     """Classify the ops in order, applying each accepted op so op N+1 is judged against the
     state op N would produce. *budget* None skips the char check (the projection pass)."""
     entries = list(working)
     results = []
+    singleton = len(ops) == 1
     for index, op in enumerate(ops):
         action = (op.get("action") or "").lower()
         old_text = op.get("old_text") or ""
@@ -174,7 +186,9 @@ def _walk(ops, working, budget):
             if action == "remove":
                 entries.pop(idx)
             else:
-                patched, error, _failure = _patch_entry(entry, old_text, content)
+                patched, error, _failure = _call_patch_entry(
+                    entry, old_text, content, singleton=singleton, hidden=hidden
+                )
                 if error:
                     status, detail, rebind_to = "CONFLICT", error, None
                 elif budget is not None and len(
@@ -201,13 +215,13 @@ def _walk(ops, working, budget):
     return results, entries
 
 
-def _classify_ops(ops, working, limit):
+def _classify_ops(ops, working, limit, hidden=None):
     """The char budget is judged on the PROJECTED FINAL STATE of the batch: an add+remove pair
     that nets inside the limit must not be rejected for its transient peak."""
-    projected, final = _walk(ops, working, None)
+    projected, final = _walk(ops, working, None, hidden=hidden)
     if len(ENTRY_DELIMITER.join(final)) <= limit:
         return projected
-    results, _final = _walk(ops, working, limit)
+    results, _final = _walk(ops, working, limit, hidden=hidden)
     return results
 
 
@@ -323,7 +337,7 @@ def _diagnose_one(store, subsystem, rec):
     if entries is None:
         item["note"] = "unknown target '{}'; record is not approvable".format(target)
         return item, []
-    ops = _classify_ops(_ops(payload), entries, limit)
+    ops = _classify_ops(_ops(payload), entries, limit, hidden=getattr(store, "_hidden", None))
     item["ops"] = ops
     return item, [result["status"] for result in ops]
 
@@ -390,7 +404,7 @@ def _salvage_record(store, rec):
             "message": "unknown target '{}'; the record was left in place".format(target),
         }
     ops = _ops(payload)
-    results = _classify_ops(ops, entries, limit)
+    results = _classify_ops(ops, entries, limit, hidden=getattr(store, "_hidden", None))
 
     kept, dropped, unresolvable = [], [], []
     for op, result in zip(ops, results):
@@ -605,10 +619,15 @@ def _try_gateway_session_info(session_id):
         return None, None, None
 
 
+def _sqlite_ro_uri(db_path):
+    """Percent-encoded read-only SQLite URI so paths with '#', '?' or '%' still open."""
+    return "{}?mode=ro".format(Path(db_path).resolve().as_uri())
+
+
 def _session_row_readonly(db_path, session_id):
     """The sessions row as plain columns, for a store the SessionDB facade will not open."""
     try:
-        uri = "file:{}?mode=ro".format(Path(db_path).as_posix())
+        uri = _sqlite_ro_uri(db_path)
         conn = sqlite3.connect(uri, uri=True, timeout=3.0)
         conn.row_factory = sqlite3.Row
         try:
@@ -870,7 +889,7 @@ def op_subagent_activity(request):
 
     conn = None
     try:
-        conn = sqlite3.connect("file:{}?mode=ro".format(db_path.as_posix()), uri=True, timeout=3.0)
+        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=3.0)
         conn.row_factory = sqlite3.Row
         if not children_from_gateway:
             out["children"] = _subagent_children(conn, scope, scope_args)
@@ -941,7 +960,7 @@ def op_sessions_list(request):
     if not db_path.exists():
         return {"sessions": []}
 
-    uri = "file:{}?mode=ro".format(db_path.as_posix())
+    uri = _sqlite_ro_uri(db_path)
     conn = sqlite3.connect(uri, uri=True, timeout=3.0)
     conn.row_factory = sqlite3.Row
     try:

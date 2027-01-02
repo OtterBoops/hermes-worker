@@ -72,7 +72,7 @@ console.log("inspect:", {
 
 const sessions = await call(4, "tools/call", {
   name: "hermes_list_sessions",
-  arguments: { cwd: "D:\\Code\\OtterBoops\\hermes-worker", limit: 3 },
+  arguments: { cwd: process.argv[3], limit: 3 },
 });
 const sessionPayload = JSON.parse(sessions.result?.content?.[0]?.text ?? "{}");
 console.log("sessions:", sessionPayload.sessions?.length, sessionPayload.sessions?.[0]?.title ?? "");

@@ -123,6 +123,7 @@ export interface Telemetry {
   costUsd: number | null;
   /** Pre-formatted by the probe module: the table never re-derives their wording. */
   opencode: string | null;
+  openrouter?: string | null;
   agyQuota: string | null;
 }
 
@@ -313,6 +314,9 @@ export const renderTelemetryTable = (telemetry: Telemetry): string[] => {
   const opencode = asText(telemetry.opencode);
   if (opencode) lines.push(row("opencode", opencode));
 
+  const openrouter = asText(telemetry.openrouter);
+  if (openrouter) lines.push(row("openrouter", openrouter));
+
   const agyQuota = asText(telemetry.agyQuota);
   if (agyQuota) lines.push(row("agy_quota", agyQuota));
 
@@ -326,11 +330,16 @@ const writeTelemetry = (telemetry: Telemetry): void => {
 
 interface QuotaCells {
   opencode: string | null;
+  openrouter: string | null;
   agyQuota: string | null;
 }
 
 /** Only the members this file calls: a probe module with extra or renamed helpers still reports. */
 interface QuotaProbeModule {
+  getQuotaProvider?: (provider: string | null | undefined) => {
+    id: string;
+    probeSummary?: (context: { model?: string; timeoutMs?: number }) => Promise<string | null>;
+  } | null;
   readProviderPool?: (provider: string, options?: { timeoutMs?: number }) => unknown;
   probeOpenCodeQuota?: (options?: { timeoutMs?: number }) => unknown;
   probeAntigravityQuota?: (options?: { timeoutMs?: number }) => unknown;
@@ -356,8 +365,8 @@ const formatCell = (
  * Quota is decoration on the report, so a missing, broken or hanging probe module must read as no
  * data: the specifier is dynamic and every failure settles into the same empty shape.
  */
-const readQuotaCells = async (): Promise<QuotaCells> => {
-  const empty = (): QuotaCells => ({ opencode: null, agyQuota: null });
+const readQuotaCells = async (provider?: string, model?: string): Promise<QuotaCells> => {
+  const empty = (): QuotaCells => ({ opencode: null, openrouter: null, agyQuota: null });
   let timer: NodeJS.Timeout | undefined;
   const budget = new Promise<QuotaCells>((resolve) => {
     timer = setTimeout(() => resolve(empty()), PROBE_BUDGET_MS);
@@ -367,18 +376,45 @@ const readQuotaCells = async (): Promise<QuotaCells> => {
   const work = (async (): Promise<QuotaCells> => {
     const specifier = "./quota-probe.js";
     const probe = (await import(specifier)) as QuotaProbeModule;
-    const [pool, quota, opencode] = await Promise.allSettled([
+    const normalizedProvider = provider?.trim().toLowerCase() ?? "";
+    const activeProvider = normalizedProvider ? probe.getQuotaProvider?.(normalizedProvider) ?? null : null;
+
+    if (activeProvider && activeProvider.id === "openrouter") {
+      const [providerSummary, quota] = await Promise.allSettled([
+        Promise.resolve(activeProvider.probeSummary?.({ model, timeoutMs: PROBE_TIMEOUT_MS }) ?? null),
+        Promise.resolve(probe.probeAntigravityQuota?.({ timeoutMs: PROBE_TIMEOUT_MS })),
+      ]);
+      const openrouterCell =
+        providerSummary.status === "fulfilled" && typeof providerSummary.value === "string" && providerSummary.value.trim()
+          ? providerSummary.value.trim()
+          : null;
+      return {
+        opencode: null,
+        openrouter: openrouterCell,
+        agyQuota: quota.status === "fulfilled" ? formatCell(probe.formatQuota, quota.value) : null,
+      };
+    }
+
+    const opencodeProvider = probe.getQuotaProvider?.("opencode-go") ?? null;
+    const [pool, quota, opencodeSummary] = await Promise.allSettled([
       Promise.resolve(probe.readProviderPool?.("opencode-go")),
       Promise.resolve(probe.probeAntigravityQuota?.({ timeoutMs: PROBE_TIMEOUT_MS })),
-      Promise.resolve(probe.probeOpenCodeQuota?.({ timeoutMs: PROBE_TIMEOUT_MS })),
+      opencodeProvider?.probeSummary
+        ? Promise.resolve(opencodeProvider.probeSummary({ model, timeoutMs: PROBE_TIMEOUT_MS }))
+        : Promise.resolve(probe.probeOpenCodeQuota?.({ timeoutMs: PROBE_TIMEOUT_MS })).then((q) =>
+            formatCell(probe.formatOpenCodeQuota, q),
+          ),
     ]);
     // The live window beats the local pool file: a stale credential row says nothing about
     // how much allowance is actually left, so the HTTP probe is preferred when it answers.
     const opencodeCell =
-      opencode.status === "fulfilled" ? formatCell(probe.formatOpenCodeQuota, opencode.value) : null;
+      opencodeSummary.status === "fulfilled" && typeof opencodeSummary.value === "string" && opencodeSummary.value.trim()
+        ? opencodeSummary.value.trim()
+        : null;
     return {
       opencode:
         opencodeCell ?? (pool.status === "fulfilled" ? formatCell(probe.formatProviderPool, pool.value) : null),
+      openrouter: null,
       agyQuota: quota.status === "fulfilled" ? formatCell(probe.formatQuota, quota.value) : null,
     };
   })().catch(empty);
@@ -390,8 +426,8 @@ const readQuotaCells = async (): Promise<QuotaCells> => {
 
 /** Probing lives on this path rather than at each call site, so every exit renders the same rows. */
 const emitTelemetry = async (telemetry: Telemetry): Promise<void> => {
-  const cells = await readQuotaCells().catch(
-    (): QuotaCells => ({ opencode: null, agyQuota: null }),
+  const cells = await readQuotaCells(telemetry.provider, telemetry.model).catch(
+    (): QuotaCells => ({ opencode: null, openrouter: null, agyQuota: null }),
   );
   writeTelemetry({ ...telemetry, ...cells });
 };

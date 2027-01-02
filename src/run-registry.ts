@@ -67,7 +67,7 @@ export const formatFailedSentinel = (runId: string): string =>
   `${HERMES_DISPATCH_FAILED_PREFIX}${runId}>>>`;
 
 /** A crashed dispatch never reaches clearRunState, so its files would otherwise stay in tmpdir forever. */
-const STALE_RUN_ENTRY = /\.(json|tmp|log)$/;
+const STALE_RUN_ENTRY = /\.(json|tmp|log|lock)$/;
 
 /** The conversation map is a shared record, not a run: pruning it would forget every live thread. */
 export const CONVERSATION_SESSIONS_FILE = "conversation-sessions.json";
@@ -76,6 +76,7 @@ export const CONVERSATION_SESSIONS_FILE = "conversation-sessions.json";
 const runEntryId = (entry: string): string | null => {
   if (entry.endsWith(".json")) return entry.slice(0, -".json".length);
   if (entry.endsWith(".log")) return entry.slice(0, -".log".length);
+  if (entry.endsWith(".lock")) return entry.slice(0, -".lock".length);
   return null;
 };
 
@@ -114,8 +115,8 @@ export const pruneStaleRuns = async (maxAgeMs: number = 24 * 60 * 60 * 1000): Pr
       continue;
     }
     if (!STALE_RUN_ENTRY.test(entry)) continue;
-    // The conversation map outlives every run it describes: it is state, not litter.
-    if (entry === CONVERSATION_SESSIONS_FILE) continue;
+    // The conversation map and its lock outlive every run they describe: state, not litter.
+    if (entry === CONVERSATION_SESSIONS_FILE || entry === CONVERSATION_LOCK_FILE) continue;
     const target = path.join(RUN_STATE_DIR, entry);
     try {
       const stat = await fsp.stat(target);
@@ -156,6 +157,62 @@ export const writeRunState = async (state: RunState): Promise<void> => {
   } catch (error) {
     await fsp.rm(temp, { force: true }).catch(() => undefined);
     throw error;
+  }
+};
+
+const runStateLockPath = (runId: string): string => path.join(RUN_STATE_DIR, `${runId}.lock`);
+
+/**
+ * Serializes read-modify-write transitions on a single run state file across processes so a
+ * concurrent `publishChildPid` or `running` update can never clobber a terminal `cancelled` or
+ * `completed` record written by `cancel`.
+ */
+export const updateRunState = async (
+  runId: string,
+  mutator: (current: RunState | null) => RunState | null,
+): Promise<RunState | null> => {
+  if (!RUN_ID_PATTERN.test(runId)) return null;
+  await fsp.mkdir(RUN_STATE_DIR, { recursive: true });
+  const lockPath = runStateLockPath(runId);
+  const token = `${process.pid}:${Math.random().toString(36).slice(2, 10)}`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let owned = false;
+
+  for (;;) {
+    try {
+      const handle = await fsp.open(lockPath, "wx");
+      try {
+        await handle.writeFile(token, "utf8");
+      } catch (writeErr) {
+        await handle.close().catch(() => undefined);
+        await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+        throw writeErr;
+      }
+      await handle.close();
+      owned = true;
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const snapshot = await readLockFileSnapshot(lockPath);
+      if (snapshot === null) continue;
+      const holderPid = Number.parseInt(snapshot.raw.split(":")[0]?.trim() ?? "", 10);
+      const abandoned =
+        (Number.isFinite(holderPid) && holderPid > 0 && !isPidAlive(holderPid)) ||
+        Date.now() - snapshot.mtimeMs > LOCK_STALE_MS;
+      if (abandoned && (await releaseLockFileIfMatches(lockPath, snapshot.raw))) continue;
+      if (Date.now() > deadline) break;
+      await sleep(LOCK_POLL_MS);
+    }
+  }
+
+  try {
+    const current = readRunState(runId);
+    const next = mutator(current);
+    if (next === null) return null;
+    await writeRunState(next);
+    return next;
+  } finally {
+    if (owned) await releaseLockFileIfMatches(lockPath, token);
   }
 };
 
@@ -293,6 +350,7 @@ export const clearRunState = async (runId: string): Promise<void> => {
   await fsp.rm(statePath, { force: true });
   await fsp.rm(`${statePath}.tmp`, { force: true });
   await fsp.rm(runLogPath(runId), { force: true });
+  await fsp.rm(runStateLockPath(runId), { force: true });
   // Each write leaves its own temp name behind if its rename lost the race against this removal.
   const prefix = `${runId}.json.`;
   try {

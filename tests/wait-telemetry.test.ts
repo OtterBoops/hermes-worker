@@ -681,3 +681,18 @@ test("buildDetailBlock renders diffStats and verification receipts without touch
     "- Verification: timed out (node long.mjs, exit unknown)",
   ]);
 });
+
+test("renderTelemetryTable renders openrouter quota row when present and omits it when absent", () => {
+  const withOr = renderTelemetryTable(
+    baseTelemetry({
+      provider: "openrouter",
+      model: "deepseek/deepseek-chat",
+      openrouter: "$12.50 left of $15.00",
+    }),
+  );
+  assert.ok(withOr.includes("| openrouter | $12.50 left of $15.00 |"));
+  assert.equal(withOr.some((line) => line.startsWith("| opencode |")), false);
+
+  const withoutOr = renderTelemetryTable(baseTelemetry({ provider: "openrouter", openrouter: null }));
+  assert.equal(withoutOr.some((line) => line.startsWith("| openrouter |")), false);
+});

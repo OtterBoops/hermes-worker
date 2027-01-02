@@ -224,8 +224,27 @@ export const validateModifiedFiles = (files: string[], repoRoot: string): Modifi
           violations.push(file);
           continue;
         }
-      } catch {
-        // Missing target already verified by physicalEscape/danglingLinkEscapes above.
+      } catch (error) {
+        // A dangling symlink targeting a blocked in-repo path (e.g. `src/link -> ../.env` before
+        // `.env` exists) has no realpath yet, so check its lexical target against the blocklist too.
+        if (isMissing(error)) {
+          try {
+            if (fs.lstatSync(absolute).isSymbolicLink()) {
+              const linkTarget = path.resolve(path.dirname(absolute), fs.readlinkSync(absolute));
+              const linkRel = normalizeGuardrailPath(toPosix(path.relative(root, linkTarget)));
+              const realLinkRel = normalizeGuardrailPath(toPosix(path.relative(realRoot, linkTarget)));
+              if (
+                (linkRel && !linkRel.startsWith("../") && isBlockedRelativePath(linkRel)) ||
+                (realLinkRel && !realLinkRel.startsWith("../") && isBlockedRelativePath(realLinkRel))
+              ) {
+                violations.push(file);
+                continue;
+              }
+            }
+          } catch {
+            // Missing or non-symlink target already verified by physicalEscape above.
+          }
+        }
       }
     }
     if (isBlockedRelativePath(relative)) {
@@ -334,7 +353,12 @@ const compileAllowedPathMatcher = (rawPattern: string): ((file: string) => boole
   }
   if (GLOB_META.test(posix)) {
     const source = `^${globSegmentToRegexSource(posix)}$`;
-    const regex = new RegExp(source, isWindows ? "i" : "");
+    let regex: RegExp;
+    try {
+      regex = new RegExp(source, isWindows ? "i" : "");
+    } catch {
+      return null;
+    }
     return (file: string) => regex.test(file);
   }
   const clean = normalizeGuardrailPath(hasTrailingSlash ? posix.slice(0, -1) : posix);
@@ -349,6 +373,23 @@ const compileAllowedPathMatcher = (rawPattern: string): ((file: string) => boole
     const target = comparisons(file);
     return target === cmp || target.startsWith(prefix);
   };
+};
+
+/**
+ * Pre-flight check for `allowedPaths` patterns so malformed globs (e.g. invalid bracket ranges
+ * like `src/[z-a].ts`) are rejected before Hermes runs rather than failing silently or crashing
+ * after edits land.
+ */
+export const validateAllowedPathPatterns = (
+  allowedPaths: string[] | undefined,
+): { valid: boolean; invalid: string[] } => {
+  if (allowedPaths === undefined) return { valid: true, invalid: [] };
+  const invalid: string[] = [];
+  for (const raw of allowedPaths) {
+    if (!raw.trim()) continue;
+    if (compileAllowedPathMatcher(raw) === null) invalid.push(raw);
+  }
+  return { valid: invalid.length === 0, invalid };
 };
 
 /**

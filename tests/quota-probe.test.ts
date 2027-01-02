@@ -565,7 +565,10 @@ const serveOnce = async (
     res.end(JSON.stringify(body));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => server.close());
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 };
 
@@ -643,14 +646,17 @@ test("probeOpenCodeQuota falls back to Hermes' own .env when the process env is 
   // service even though `hermes auth` had written a working key.
   const previousHome = process.env.HERMES_HOME;
   const previousKey = process.env.OPENCODE_GO_API_KEY;
+  const previousFallbackKey = process.env.OPENCODE_API_KEY;
   const { dir } = sandbox(t);
   fs.writeFileSync(path.join(dir, ".env"), '# comment\nOTHER=1\nOPENCODE_GO_API_KEY=oc_sk_from_file\n', "utf8");
   process.env.HERMES_HOME = dir;
   delete process.env.OPENCODE_GO_API_KEY;
+  delete process.env.OPENCODE_API_KEY;
   t.after(() => {
     if (previousHome === undefined) delete process.env.HERMES_HOME;
     else process.env.HERMES_HOME = previousHome;
     if (previousKey !== undefined) process.env.OPENCODE_GO_API_KEY = previousKey;
+    if (previousFallbackKey !== undefined) process.env.OPENCODE_API_KEY = previousFallbackKey;
   });
 
   const seen: Array<string | undefined> = [];
@@ -660,7 +666,10 @@ test("probeOpenCodeQuota falls back to Hermes' own .env when the process env is 
     res.end(JSON.stringify(OPENCODE_USAGE));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => server.close());
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   const quota = await probeOpenCodeQuota({ openCodeUrl: url, timeoutMs: 2000 });
@@ -837,7 +846,10 @@ test("probeOpenRouterKey parses /api/v1/key and fails open on missing key or non
     );
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => server.close());
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   const info = await probeOpenRouterKey({ openRouterUrl: url, openRouterKey: "sk-or-v1-test", timeoutMs: 2000 });
