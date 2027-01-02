@@ -46,8 +46,10 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
 5. A second turn of the same conversation resumes the session the last turn left behind and is told
    what changed under it since then. `resumeSessionId` continues a specific session, `newSession`
    starts fresh, and a session compacted `maxCompacts` times is rotated into a fresh session carrying
-   a handoff note. With `verifyCommand`, the command runs in the checkout after every turn and a
-   failing exit is fed back as the next turn's task.
+   a handoff note. With `verifyCommand`, the command runs in the checkout after every turn (up to
+   `maxTurns`, default `3`, clamped to `1..10`, with a 15-minute timeout per verification run) and a
+   failing exit is fed back as the next turn's task until it passes, hits `maxTurns`, times out, or
+   the turn itself fails without a resumable session.
 6. If the Go allowance is refused (quota exhausted), the dispatch fails closed: `success: false`,
    `modelFallback: true`, and a `warning` naming the fallback model. The run's changes are reverted,
    so Antigravity never sees fallback-model output presented as work from the pinned model.
