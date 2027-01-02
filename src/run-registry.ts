@@ -197,7 +197,13 @@ export const updateRunState = async (
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const snapshot = await readLockFileSnapshot(lockPath);
-      if (snapshot === null) continue;
+      if (snapshot === null) {
+        if (Date.now() > deadline) {
+          throw new Error(`Timed out waiting for run state lock for ${runId} after ${LOCK_WAIT_MS}ms`);
+        }
+        await sleep(LOCK_POLL_MS);
+        continue;
+      }
       const holderPid = Number.parseInt(snapshot.raw.split(":")[0]?.trim() ?? "", 10);
       const abandoned =
         (Number.isFinite(holderPid) && holderPid > 0 && !isPidAlive(holderPid)) ||
@@ -526,8 +532,12 @@ const withConversationLock = async <T>(work: () => Promise<T>): Promise<T> => {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const snapshot = await readLockSnapshot();
-      // Gone between the failed create and this read: its holder released it, so try the create again.
-      if (snapshot === null) continue;
+      // Gone between the failed create and this read, or unreadable: bound retries by the deadline.
+      if (snapshot === null) {
+        if (Date.now() > deadline) break;
+        await sleep(LOCK_POLL_MS);
+        continue;
+      }
       if (snapshotIsAbandoned(snapshot) && (await releaseConversationLock(snapshot.raw))) continue;
       if (Date.now() > deadline) {
         // Refusing the write would lose the caller's binding outright, and the section being waited
@@ -690,7 +700,15 @@ export const acquireRepoReservation = async (
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const snapshot = await readLockFileSnapshot(lockPath);
-      if (snapshot === null) continue;
+      if (snapshot === null) {
+        if (Date.now() > deadline) {
+          const active = findActiveConflict();
+          if (active) return { acquired: false, conflict: active };
+          break;
+        }
+        await sleep(LOCK_POLL_MS);
+        continue;
+      }
       const holder = parseRepoReservation(snapshot.raw);
       if (holder) {
         const abandoned = !isPidAlive(holder.workerPid);
