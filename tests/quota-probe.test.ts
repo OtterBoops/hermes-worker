@@ -946,3 +946,62 @@ test("POWERSHELL_DISCOVERY strips single and double quotes from --csrf_token", (
     assert.equal(pattern.exec(commandLine)?.[1], expected, commandLine);
   }
 });
+
+test(
+  "discoverOnPosix strips matching single and double quotes from --csrf_token",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { dir, hubDir } = sandbox(t);
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const pgrepPath = path.join(binDir, "pgrep");
+    const ssPath = path.join(binDir, "ss");
+
+    let receivedToken: string | undefined;
+    const server = await startServer(t, (request, response) => {
+      receivedToken = request.headers["x-codeium-csrf-token"] as string | undefined;
+      if (receivedToken !== "my-token") {
+        response.writeHead(403).end();
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(QUOTA_BODY));
+    });
+
+    fs.writeFileSync(
+      ssPath,
+      `#!/bin/sh\nprintf 'LISTEN 0 128 127.0.0.1:${server.port} 0.0.0.0:* users:(("language_server",pid=4242,fd=3))\\n'\n`,
+      { mode: 0o755 },
+    );
+
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${binDir}${path.delimiter}${savedPath ?? ""}`;
+    t.after(() => {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+    });
+
+    const cases = [
+      { flag: "--csrf_token 'my-token'", expected: "process" },
+      { flag: "--csrf_token='my-token'", expected: "process" },
+      { flag: '--csrf_token "my-token"', expected: "process" },
+      { flag: '--csrf_token="my-token"', expected: "process" },
+      { flag: "--csrf_token my-token", expected: "process" },
+      { flag: "--csrf_token 'my-token\"", expected: null },
+    ];
+
+    for (const { flag, expected } of cases) {
+      receivedToken = undefined;
+      fs.writeFileSync(pgrepPath, `#!/bin/sh\nprintf "4242 /usr/bin/language_server %s\\n" "${flag.replace(/"/g, '\\"')}"\n`, {
+        mode: 0o755,
+      });
+      const quota = await withoutEndpointEnv(() => probeAntigravityQuota({ hubDir, timeoutMs: 2_000 }));
+      if (expected === null) {
+        assert.equal(quota, null, `expected null for ${flag}`);
+        assert.equal(receivedToken, undefined, `mismatched quotes must not send a request for ${flag}`);
+      } else {
+        assert.equal(quota?.source, expected, `expected ${expected} for ${flag}`);
+        assert.equal(receivedToken, "my-token", `expected stripped token for ${flag}`);
+      }
+    }
+  },
+);
