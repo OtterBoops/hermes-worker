@@ -291,10 +291,10 @@ const hubDirOf = (options: QuotaProbeOptions): string =>
   options.hubDir ?? path.join(os.homedir(), ".gemini", "antigravity", "daemon");
 
 /** One PowerShell spawn: two spawns would cost more than the budget the probe is allowed. */
-const POWERSHELL_DISCOVERY = [
+export const POWERSHELL_DISCOVERY = [
   "$p = Get-CimInstance Win32_Process -Filter \"Name LIKE 'language_server%.exe'\" | Where-Object { $_.CommandLine -match '--csrf_token' } | Select-Object -First 1",
   "if (-not $p) { exit 0 }",
-  "$token = [regex]::Match($p.CommandLine, '--csrf_token[= ]+\"?([^\" ]+)\"?').Groups[1].Value",
+  "$token = [regex]::Match($p.CommandLine, '--csrf_token[= ]+[\"'']?([^\"'' ]+)[\"'']?').Groups[1].Value",
   "if (-not $token) { exit 0 }",
   "Write-Output ('CSRF=' + $token)",
   "$ports = @()",
