@@ -153,8 +153,8 @@ always overrides). When blocked, the dispatch throws an error rather than emitti
   verifying it against a live response (or a captured sample). Unknown and unverified providers
   return `null` from `getQuotaProvider()` and fail open with no network calls and no fake metrics.
 - Credentials for the quota probes are read from the environment, then from `$HERMES_HOME/.env`:
-  `OPENCODE_GO_API_KEY` for `opencode-go` (the environment also accepts `OPENCODE_API_KEY`; the
-  `.env` fallback only reads `OPENCODE_GO_API_KEY`), and `OPENROUTER_API_KEY` for `openrouter`.
+  `OPENCODE_GO_API_KEY` (falling back to `OPENCODE_API_KEY` in both the environment and `.env`)
+  for `opencode-go`, and `OPENROUTER_API_KEY` for `openrouter`.
 - Thresholds: `HERMES_MAX_MONTHLY_PACE_PCT` caps the `opencode-go` monthly pace forecast (default 110)
   and `HERMES_OPENROUTER_MIN_REMAINING_USD` sets the `openrouter` budget floor (default 0).
 - Free models (`free` or a `-free`, `:free` or `/free` suffix on `opencode-go`, `:free` or
