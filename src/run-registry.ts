@@ -147,6 +147,9 @@ const renameIntoPlace = async (temp: string, target: string): Promise<void> => {
 
 /** A rename is atomic on NTFS and POSIX alike, so a poller never reads a half-written record. */
 export const writeRunState = async (state: RunState): Promise<void> => {
+  if (!RUN_ID_PATTERN.test(state.runId)) {
+    throw new Error(`Invalid runId: ${state.runId}`);
+  }
   await fsp.mkdir(RUN_STATE_DIR, { recursive: true });
   const target = runStatePath(state.runId);
   // A shared temp name lets two writers interleave their bytes into one unparseable record.

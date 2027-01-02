@@ -188,6 +188,22 @@ test("clearRunState refuses an id that resolves outside the state directory", as
   assert.equal(fs.existsSync(victim), true, "an id with a separator must never become a path to delete");
 });
 
+test("writeRunState refuses an id that does not match RUN_ID_PATTERN", async (t) => {
+  const name = uniqueId("escape");
+  const escaped = path.join(os.tmpdir(), `${name}.json`);
+  t.after(() => fs.rmSync(escaped, { force: true }));
+
+  await assert.rejects(
+    () => writeRunState(runningState(`../${name}`)),
+    /Invalid runId/,
+    "an id with a separator must be rejected before touching disk",
+  );
+  await assert.rejects(() => writeRunState(runningState("")), /Invalid runId/);
+  await assert.rejects(() => writeRunState(runningState("bad id")), /Invalid runId/);
+
+  assert.equal(fs.existsSync(escaped), false, "no file may be written outside the state directory");
+});
+
 test("listActiveRuns sorts a malformed startedAt instead of returning arbitrary order", async (t) => {
   const noStamp = uniqueId("sort-none");
   const stamped = uniqueId("sort-stamp");
