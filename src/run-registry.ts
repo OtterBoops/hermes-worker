@@ -203,7 +203,9 @@ export const updateRunState = async (
         (Number.isFinite(holderPid) && holderPid > 0 && !isPidAlive(holderPid)) ||
         Date.now() - snapshot.mtimeMs > LOCK_STALE_MS;
       if (abandoned && (await releaseLockFileIfMatches(lockPath, snapshot.raw))) continue;
-      if (Date.now() > deadline) break;
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting for run state lock for ${runId} after ${LOCK_WAIT_MS}ms`);
+      }
       await sleep(LOCK_POLL_MS);
     }
   }

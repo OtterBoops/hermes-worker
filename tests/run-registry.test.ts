@@ -895,3 +895,30 @@ test("updateRunState serializes concurrent mutations so childPid updates cannot 
   assert.equal((final?.result as { cancelled?: boolean } | undefined)?.cancelled, true);
   assert.equal(final?.childPid, 99999);
 });
+
+test("updateRunState rejects without mutating state when lock acquisition times out", async (t) => {
+  const runId = uniqueId("update-timeout");
+  const lockPath = path.join(RUN_STATE_DIR, `${runId}.lock`);
+  const holderToken = `${process.pid}:other`;
+  t.after(async () => {
+    await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+    await clearRunState(runId);
+  });
+
+  await writeRunState(runningState(runId, { workerPid: process.pid, childPid: 12345 }));
+  await fsp.writeFile(lockPath, holderToken, "utf8");
+
+  let mutatorCalled = false;
+  await assert.rejects(
+    () =>
+      updateRunState(runId, (current) => {
+        mutatorCalled = true;
+        return current ? { ...current, childPid: 67890 } : null;
+      }),
+    /Timed out waiting for run state lock/,
+  );
+
+  assert.equal(mutatorCalled, false, "mutator must not run without holding the lock");
+  assert.equal(readRunState(runId)?.childPid, 12345, "persisted run state must remain unchanged");
+  assert.equal(fs.readFileSync(lockPath, "utf8"), holderToken, "active holder's lock file must remain intact");
+});
