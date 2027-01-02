@@ -36,11 +36,13 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
 3. Before touching the checkout, stale run artifacts are pruned and a per-checkout reservation is
    acquired; if another live run already owns the same repository root, the dispatch is refused with
    that run's `runHandle`, `waitCommand`, and `cancel` command so overlapping runs cannot corrupt
-   each other's snapshots or rollbacks. The working tree is then captured as a git tree object
-   through a throwaway index, so the caller's own
-   `.git/index` is never touched. Tracked changes and untracked files are part of that baseline
-   (blocked secret paths are skipped), so `git diff <baselineTreeSha>` reports strictly what Hermes
-   changed and never re-reports the caller's in-progress edits.
+   each other's snapshots or rollbacks. The working tree is then captured before the run
+   (`baselineTreeSha`) and after each turn (`afterTreeSha`) as git tree objects through a throwaway
+   index, so the caller's own `.git/index` is never touched. Tracked changes and untracked files are
+   part of both snapshots (blocked secret paths are skipped), so
+   `git diff --binary --no-renames <baselineTreeSha> <afterTreeSha>` reports strictly what Hermes
+   changed without re-reporting the caller's in-progress edits or pulling in later working-tree
+   changes.
 4. `hermes --usage-file … chat --query-file … --format stream-json --in <repository> -c "<title> #<runId>" --create-if-missing
    --yolo --source gui --provider <provider> --model deepseek-v4.1-flash --reasoning high` runs the
    turn directly in the checkout on the shared gateway, so Desktop streams it live (`--usage-file`
