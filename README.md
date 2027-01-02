@@ -177,7 +177,7 @@ always overrides). When blocked, the dispatch throws an error rather than emitti
 
 ## Registering with Antigravity
 
-Add to `.gemini/config/mcp_config.json`:
+Add to `~/.gemini/config/mcp_config.json`:
 
 ```json
 {
