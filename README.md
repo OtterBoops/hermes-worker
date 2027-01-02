@@ -34,9 +34,10 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
    `.git/index` is never touched. Tracked changes and untracked files are part of that baseline
    (blocked secret paths are skipped), so `git diff <baselineTreeSha>` reports strictly what Hermes
    changed and never re-reports the caller's in-progress edits.
-4. `hermes chat --query-file … --format stream-json --in <repository> -c "<title> #<runId>" --create-if-missing
+4. `hermes --usage-file … chat --query-file … --format stream-json --in <repository> -c "<title> #<runId>" --create-if-missing
    --yolo --source gui --provider <provider> --model deepseek-v4.1-flash --reasoning high` runs the
-   turn directly in the checkout on the shared gateway, so Desktop streams it live. `provider` defaults
+   turn directly in the checkout on the shared gateway, so Desktop streams it live (`--usage-file`
+   sits before `chat` because Hermes rejects it after the subcommand). `provider` defaults
    to Hermes `config.yaml` `model.provider` (falling back to `opencode-go`), and `model`/`reasoning`
    default to `deepseek-v4.1-flash`/`high`; the caller can override all three per new session. A fresh session's
    title carries the run id, because `-c <title> --create-if-missing` resolves an existing session with
