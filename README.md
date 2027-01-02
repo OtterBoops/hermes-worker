@@ -58,9 +58,12 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
    `maxTurns`, default `3`, clamped to `1..10`, with a 15-minute timeout per verification run) and a
    failing exit is fed back as the next turn's task until it passes, hits `maxTurns`, times out, or
    the turn itself fails without a resumable session.
-6. If the Go allowance is refused (quota exhausted), the dispatch fails closed: `success: false`,
-   `modelFallback: true`, and a `warning` naming the fallback model. The run's changes are reverted,
-   so Antigravity never sees fallback-model output presented as work from the pinned model.
+6. If the active provider falls back to a different model (detected via an early turn-1 fallback
+   abort, `fallbackActive` in the session record, or a usage ledger naming a model other than the
+   requested one), the dispatch fails closed: `success: false`, `modelFallback: true`, and a
+   `warning` naming the fallback model and provider. The run's changes are reverted and the
+   conversation binding is cleared, so Antigravity never sees fallback-model output presented as
+   work from the pinned model.
 7. Modified files are checked against the guardrails (and, when set, `readOnly` forbids any file
    modification while `allowedPaths` restricts edits to matching repo-relative prefixes or globs).
    A violation reverts the run's own changes and reports the offending paths in `violations`; an
