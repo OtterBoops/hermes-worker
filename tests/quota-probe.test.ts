@@ -677,6 +677,40 @@ test("probeOpenCodeQuota falls back to Hermes' own .env when the process env is 
   assert.deepEqual(seen, ["Bearer oc_sk_from_file"]);
 });
 
+test("probeOpenCodeQuota falls back to OPENCODE_API_KEY in Hermes' own .env", async (t) => {
+  const previousHome = process.env.HERMES_HOME;
+  const previousKey = process.env.OPENCODE_GO_API_KEY;
+  const previousFallbackKey = process.env.OPENCODE_API_KEY;
+  const { dir } = sandbox(t);
+  fs.writeFileSync(path.join(dir, ".env"), "OPENCODE_API_KEY=oc_sk_fallback_from_file\n", "utf8");
+  process.env.HERMES_HOME = dir;
+  delete process.env.OPENCODE_GO_API_KEY;
+  delete process.env.OPENCODE_API_KEY;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HERMES_HOME;
+    else process.env.HERMES_HOME = previousHome;
+    if (previousKey !== undefined) process.env.OPENCODE_GO_API_KEY = previousKey;
+    if (previousFallbackKey !== undefined) process.env.OPENCODE_API_KEY = previousFallbackKey;
+  });
+
+  const seen: Array<string | undefined> = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.headers.authorization);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(OPENCODE_USAGE));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const quota = await probeOpenCodeQuota({ openCodeUrl: url, timeoutMs: 2000 });
+  assert.ok(quota, "the fallback .env key must be picked up");
+  assert.deepEqual(seen, ["Bearer oc_sk_fallback_from_file"]);
+});
+
 test("evaluateMonthlyPace blocks above cap and ignores day-1 spikes or missing windows", () => {
   const dayMs = 24 * 60 * 60 * 1000;
   const nowMs = Date.parse("2026-12-23T14:00:00.000Z");
