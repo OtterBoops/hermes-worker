@@ -896,6 +896,61 @@ test("updateRunState serializes concurrent mutations so childPid updates cannot 
   assert.equal(final?.childPid, 99999);
 });
 
+test("updateRunState stops waiting when its lock file is unreadable instead of busy-looping", async (t) => {
+  const runId = uniqueId("update-unreadable-lock");
+  const lockPath = path.join(RUN_STATE_DIR, `${runId}.lock`);
+  await fsp.mkdir(RUN_STATE_DIR, { recursive: true });
+  t.after(async () => {
+    await fsp.rm(lockPath, { recursive: true, force: true }).catch(() => undefined);
+    await clearRunState(runId);
+  });
+
+  await writeRunState(runningState(runId, { workerPid: process.pid, childPid: 99 }));
+  // A directory triggers EEXIST on open("wx") and EISDIR on readFile for every user, including root.
+  await fsp.mkdir(lockPath);
+
+  let mutatorCalled = false;
+  const startedAt = Date.now();
+  await assert.rejects(
+    () =>
+      updateRunState(runId, (current) => {
+        mutatorCalled = true;
+        return current ? { ...current, childPid: 12345 } : null;
+      }),
+    /Timed out waiting for run state lock/,
+  );
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(mutatorCalled, false, "mutator must not run without holding the lock");
+  assert.equal(readRunState(runId)?.childPid, 99, "persisted run state must remain unchanged");
+  assert.ok(elapsedMs >= 1_900 && elapsedMs < 5_000, `expected timeout near LOCK_WAIT_MS, got ${elapsedMs}ms`);
+  assert.equal(fs.statSync(lockPath).isDirectory(), true, "unreadable lock must be left untouched");
+});
+
+test("acquireRepoReservation stops waiting when its lock file is unreadable instead of busy-looping", async (t) => {
+  const repo = path.join(os.tmpdir(), uniqueId("repo-unreadable-lock"));
+  const activeRunId = uniqueId("res-unreadable-active");
+  const contenderRunId = uniqueId("res-unreadable-contender");
+  const lockPath = repoReservationPath(repo);
+  await fsp.mkdir(RUN_STATE_DIR, { recursive: true });
+  t.after(async () => {
+    await clearRunState(activeRunId);
+    await fsp.rm(lockPath, { recursive: true, force: true }).catch(() => undefined);
+  });
+
+  await writeRunState(runningState(activeRunId, { repoRoot: repo, workerPid: process.pid }));
+  await fsp.mkdir(lockPath);
+
+  const startedAt = Date.now();
+  const result = await acquireRepoReservation(repo, contenderRunId);
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(result.acquired, false);
+  if (!result.acquired) assert.equal(result.conflict.runId, activeRunId);
+  assert.ok(elapsedMs >= 450 && elapsedMs < 3_000, `expected timeout near REPO_RESERVATION_READ_WAIT_MS, got ${elapsedMs}ms`);
+  assert.equal(fs.statSync(lockPath).isDirectory(), true, "unreadable lock must be left untouched");
+});
+
 test("updateRunState rejects without mutating state when lock acquisition times out", async (t) => {
   const runId = uniqueId("update-timeout");
   const lockPath = path.join(RUN_STATE_DIR, `${runId}.lock`);
