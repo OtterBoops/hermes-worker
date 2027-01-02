@@ -150,9 +150,12 @@ always overrides). The active provider is auto-detected from the resumed session
 - A local Hermes install (`HERMES_HOME`, default `%LOCALAPPDATA%\hermes` on Windows or `~/.hermes`
   on POSIX). The interpreter is discovered from the PM dependency environment and probed for
   `tools.write_approval`; override with `HERMES_PYTHON`.
-- Optional overrides: `HERMES_BIN` (Hermes CLI path, otherwise `<HERMES_HOME>/bin/hermes`),
-  `HERMES_MAX_COMPACTS` (default compaction limit, 2) and `HERMES_WAIT_MISSING_GRACE_MS` (wait CLI
-  grace for a missing run record, default 3000).
+- Optional overrides: `HERMES_BIN` (Hermes CLI path, otherwise `<HERMES_HOME>\bin\hermes.exe` on
+  Windows or `<HERMES_HOME>/bin/hermes` on POSIX), `HERMES_MAX_COMPACTS` (default compaction limit,
+  2), `HERMES_WAIT_MISSING_GRACE_MS` (wait CLI grace for a missing run record, default 3000) and
+  `HERMES_WAIT_HEARTBEAT_MS` (wait CLI silent-stretch heartbeat interval, default 30000). Quota
+  gate overrides (`HERMES_QUOTA_GATE`, `HERMES_MAX_MONTHLY_PACE_PCT` and
+  `HERMES_OPENROUTER_MIN_REMAINING_USD`) are described in [Quota providers & gates](#quota-providers--gates).
 
 ## Registering with Antigravity
 
