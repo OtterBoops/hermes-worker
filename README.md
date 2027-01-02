@@ -33,7 +33,11 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
    matches (via `conversationId`, `project`, or workspace folder); a `cwd`-only dispatch with no
    matching Antigravity project skips provisioning (`dispatchHermesTask` does not pass
    `allowProvision: true`).
-3. The working tree is captured as a git tree object through a throwaway index, so the caller's own
+3. Before touching the checkout, stale run artifacts are pruned and a per-checkout reservation is
+   acquired; if another live run already owns the same repository root, the dispatch is refused with
+   that run's `runHandle`, `waitCommand`, and `cancel` command so overlapping runs cannot corrupt
+   each other's snapshots or rollbacks. The working tree is then captured as a git tree object
+   through a throwaway index, so the caller's own
    `.git/index` is never touched. Tracked changes and untracked files are part of that baseline
    (blocked secret paths are skipped), so `git diff <baselineTreeSha>` reports strictly what Hermes
    changed and never re-reports the caller's in-progress edits.
