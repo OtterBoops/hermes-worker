@@ -80,7 +80,7 @@ events: `[Hermes:Start]`, `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, `
 rather than both a Tool and an Exec line. Hermes' `tool_call_id` and name-only result events are
 correlated for suppression, and JSON-encoded result envelopes are unwrapped before clipping. Child
 stderr lines (retries, provider errors) are forwarded clipped and deduplicated; the `Session:`
-framing line is not. `wait.js` prints a throttled `[Hermes Worker] still running, <n>s elapsed, no
+and `session_id:` framing lines are not. `wait.js` prints a throttled `[Hermes Worker] still running, <n>s elapsed, no
 new log output.` heartbeat during silent stretches (30s default, `HERMES_WAIT_HEARTBEAT_MS` override). Running the
 `waitCommand` from a `status: 'running'` answer streams those lines live, then prints a telemetry
 table and one sentinel line:
