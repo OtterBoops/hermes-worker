@@ -131,8 +131,9 @@ the command instead of guessing a timeout. `<<<HERMES_DISPATCH_FAILED:<runId>>>`
 `COMPLETE` form when the run did not succeed. After the sentinel, the wait CLI also prints
 `[Hermes Summary]` when the run returned a summary, and `[Hermes Result Detail]` when any of
 `Warning`, `Detached`, `Files Changed`, `Diff Stats`, `Verification` or `Pending Writes` (up to
-10 entries) are present, followed by the verdict message. Sentinel prefixes inside `summary` and
-`message` are defused so model-authored text cannot spoof the verdict line. The wait CLI prunes
+10 entries) are present, followed by the verdict message. Sentinel prefixes inside `summary`,
+`[Hermes Result Detail]`, and `message` are defused so model-authored text cannot spoof the verdict
+line. The wait CLI prunes
 both the log and the state file when a run finishes with no kept changes, and retains the state
 record when `changesKept` is true (so `hermes_worktree_action action=discard` can revert it) or
 when the run was cancelled (so a retry of `cancel` can still interrupt the Gateway and revert the
