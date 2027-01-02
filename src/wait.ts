@@ -537,7 +537,7 @@ const finish = async (runId: string, state: RunState): Promise<void> => {
     process.stdout.write(`\n[Hermes Summary]\n${defuseSentinels(result.summary.trim())}\n`);
   }
   const detail = buildDetailBlock(result);
-  if (detail.length > 0) process.stdout.write(`${detail.join("\n")}\n`);
+  if (detail.length > 0) process.stdout.write(`${defuseSentinels(detail.join("\n"))}\n`);
   if (typeof result?.message === "string" && result.message.trim()) {
     process.stdout.write(`${defuseSentinels(result.message.trim())}\n`);
   }
