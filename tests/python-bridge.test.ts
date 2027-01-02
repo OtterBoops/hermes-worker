@@ -765,3 +765,49 @@ test("subagent polling returns an empty batch when there is no session store", a
     "a read must never create the store it could not find",
   );
 });
+
+test("ID_PATTERN anchors the true end of string so trailing newlines are rejected", async () => {
+  const patternLine = BRIDGE_SCRIPT.split("\n").find((line) => line.startsWith("ID_PATTERN = "));
+  assert.equal(
+    patternLine,
+    String.raw`ID_PATTERN = re.compile(r"\A[A-Za-z0-9_-]+\Z")`,
+    "Python re '$' matches before a trailing newline; use \\A and \\Z",
+  );
+
+  let python: string;
+  try {
+    python = await interpreterPath();
+  } catch {
+    return;
+  }
+
+  const checkIdStart = BRIDGE_SCRIPT.indexOf("def _check_id(value):");
+  const checkIdEnd = BRIDGE_SCRIPT.indexOf("\n\ndef _ops(");
+  const safeIdStart = BRIDGE_SCRIPT.indexOf("def _safe_record_id(rec):");
+  const safeIdEnd = BRIDGE_SCRIPT.indexOf("\n\ndef _unreadable(");
+  assert.ok(checkIdStart !== -1 && checkIdEnd > checkIdStart);
+  assert.ok(safeIdStart !== -1 && safeIdEnd > safeIdStart);
+
+  const snippet = [
+    "import re",
+    patternLine,
+    BRIDGE_SCRIPT.slice(checkIdStart, checkIdEnd),
+    BRIDGE_SCRIPT.slice(safeIdStart, safeIdEnd),
+    'assert _check_id("abc") == "abc"',
+    'assert _check_id("a_b-1") == "a_b-1"',
+    'assert _check_id("all") == "all"',
+    'assert _safe_record_id({"id": "abc"}) == "abc"',
+    'assert _safe_record_id({"id": "all"}) is None',
+    'assert _safe_record_id({"id": "abc\\n"}) is None',
+    'assert _safe_record_id({"id": "\\nabc"}) is None',
+    'assert _safe_record_id({"id": "../escaped"}) is None',
+    "try:",
+    '    _check_id("abc\\n")',
+    '    raise AssertionError("_check_id accepted trailing newline")',
+    "except ValueError:",
+    "    pass",
+  ].join("\n");
+
+  const res = await run(python, ["-c", snippet], { timeoutMs: 10_000 });
+  assert.equal(res.code, 0, res.stderr || res.stdout);
+});
