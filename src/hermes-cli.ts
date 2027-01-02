@@ -16,14 +16,13 @@ import {
   validateAllowedPaths,
   validateModifiedFiles,
 } from "./guardrails.js";
-import { hermesCommand, hermesExe, readHermesConfigProvider, stateDbPath } from "./hermes-paths.js";
+import { hermesCommand, readHermesConfigProvider, stateDbPath } from "./hermes-paths.js";
 import {
   collectNewPendingWrites,
   snapshotPendingIds,
   type PendingRecord,
 } from "./memory-manager.js";
 import {
-  normalizeForCompare,
   resolveAntigravityProject,
   type ResolvedProject,
 } from "./project-binding.js";
@@ -45,7 +44,6 @@ import {
   runLogPath,
   updateRunState,
   writeConversationSession,
-  writeRunState,
   type ConversationSessionRecord,
   type RunState,
   type RunStateClassification,
