@@ -56,10 +56,11 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
    A violation reverts the run's own changes and reports the offending paths in `violations`; an
    empty run leaves the checkout as it was. Otherwise the changes stay in the checkout, and
    `hermes_worktree_action action=discard runHandle=agy-<runId>` reverts exactly those changes.
-8. The conversation binding records the tree the turn ended on, so the next turn resumes against it.
-   The same read reports the model that actually answered: Hermes falls back (429 from the pinned
-   provider) without failing the run, so `model`, `provider` and `modelFallback` are returned and a
-   downgraded run also carries a `warning`.
+8. The conversation binding records the tree the turn ended on, so the next turn resumes against it
+   (skipped and cleared when a run is reverted). The same post-run attribution check reports `model`,
+   `provider` and `modelFallback`: a fallback fails closed as in step 6 (`success: false`, changes
+   reverted, `warning` naming the fallback model), and a run whose answering model cannot be
+   verified from either the usage ledger or `state.db` also fails with a `warning`.
 
 `--source gui`, not `antigravity`: the gateway only admits its own surface vocabulary
 (`cli`, `tui`, `gui`, `acp`, `tool`, `oneshot`) and refuses anything else, while `oneshot` would
