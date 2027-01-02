@@ -205,3 +205,20 @@ test("a failed interpreter probe is not memoised as a failure", async (t) => {
   process.env.HERMES_PYTHON = missing;
   await assert.rejects(resolveHermesPython(), /nope-python\.exe/);
 });
+
+
+test("readHermesEnv strips inline comments without losing literal hashes", (t) => {
+  const home = withHome(t);
+  fs.writeFileSync(path.join(home, ".env"), [
+    'DOUBLE="key # inside" # rotated',
+    "SINGLE='key # inside' # rotated",
+    "PLAIN=key#part # rotated",
+    "HASH=key#part",
+    "EMPTY= # comment",
+  ].join("\n"));
+  assert.equal(readHermesEnv("DOUBLE"), "key # inside");
+  assert.equal(readHermesEnv("SINGLE"), "key # inside");
+  assert.equal(readHermesEnv("PLAIN"), "key#part");
+  assert.equal(readHermesEnv("HASH"), "key#part");
+  assert.equal(readHermesEnv("EMPTY"), null);
+});

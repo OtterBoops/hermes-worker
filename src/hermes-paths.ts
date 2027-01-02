@@ -36,8 +36,12 @@ export const readHermesEnv = (name: string): string | null => {
     if (eq <= 0) continue;
     const key = trimmed.slice(0, eq).trim().replace(/^export\s+/, "");
     if (key !== name) continue;
-    // Only a matched pair is quoting: a stray quote is part of the value, not something to strip.
-    const value = trimmed.slice(eq + 1).trim().replace(/^(["'])(.*)\1$/, "$2");
+    // Only a matched pair is quoting. A whitespace-prefixed # starts an inline comment.
+    const rawValue = trimmed.slice(eq + 1);
+    const rest = rawValue.trim();
+    const quoted = /^(["'])((?:\\.|(?!\1).)*)\1(?:\s+#.*)?$/.exec(rest);
+    const value = /^\s+#/.test(rawValue) ? ""
+      : quoted ? quoted[2] : rest.replace(/\s+#.*$/, "").trimEnd();
     result = value.length > 0 ? value : null;
   }
   return result;
