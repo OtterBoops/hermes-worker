@@ -28,8 +28,11 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
 1. The prompt is scanned for credentials and any `allowedPaths` patterns are validated upfront;
    anything that looks like a token/private key or an invalid pattern (absolute path, `..`
    traversal, or malformed glob) aborts before git is touched.
-2. The Antigravity workspace is resolved to a Hermes project (provisioned with
-   `hermes project create` when absent), and the git toplevel pins the repository root.
+2. The git toplevel pins the repository root, and the checkout is matched against existing Hermes
+   projects by path. When absent, `hermes project create` is run only if an Antigravity project
+   matches (via `conversationId`, `project`, or workspace folder); a `cwd`-only dispatch with no
+   matching Antigravity project skips provisioning (`dispatchHermesTask` does not pass
+   `allowProvision: true`).
 3. The working tree is captured as a git tree object through a throwaway index, so the caller's own
    `.git/index` is never touched. Tracked changes and untracked files are part of that baseline
    (blocked secret paths are skipped), so `git diff <baselineTreeSha>` reports strictly what Hermes
