@@ -640,3 +640,28 @@ test("glob character classes cannot match path separators", () => {
   );
   assert.deepEqual(positiveRange.violations, ["src/a/c.ts"]);
 });
+
+test("nested brace globs in allowedPaths match all expanded alternatives", () => {
+  const pattern = "src/{a/{b,c},d}.ts";
+  assert.deepEqual(validateAllowedPathPatterns([pattern]), { valid: true, invalid: [] });
+  const verdict = validateAllowedPaths(
+    ["src/a/b.ts", "src/a/c.ts", "src/d.ts", "src/a/d.ts", "src/b.ts", "src/e.ts"],
+    { allowedPaths: [pattern] },
+  );
+  assert.equal(verdict.valid, false);
+  assert.deepEqual(verdict.violations, ["src/a/d.ts", "src/b.ts", "src/e.ts"]);
+
+  const deep = validateAllowedPaths(
+    ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts", "src/e.ts"],
+    { allowedPaths: ["src/{a,{b,{c,d}}}.ts"] },
+  );
+  assert.equal(deep.valid, false);
+  assert.deepEqual(deep.violations, ["src/e.ts"]);
+
+  const withBracket = validateAllowedPaths(
+    ["src/a,b.ts", "src/a}b.ts", "src/c.ts", "src/d.ts"],
+    { allowedPaths: ["src/{a[},]b,c}.ts"] },
+  );
+  assert.equal(withBracket.valid, false);
+  assert.deepEqual(withBracket.violations, ["src/d.ts"]);
+});

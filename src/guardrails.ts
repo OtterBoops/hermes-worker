@@ -314,11 +314,36 @@ const globSegmentToRegexSource = (pattern: string): string => {
       continue;
     }
     if (ch === "{") {
-      const close = pattern.indexOf("}", i + 1);
+      let depth = 1;
+      let start = i + 1;
+      const parts: string[] = [];
+      let close = -1;
+      for (let j = i + 1; j < pattern.length; j += 1) {
+        const c = pattern[j];
+        if (c === "[") {
+          const bracketClose = pattern.indexOf("]", j + 1);
+          if (bracketClose !== -1) {
+            j = bracketClose;
+          }
+          continue;
+        }
+        if (c === "{") {
+          depth += 1;
+        } else if (c === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            parts.push(pattern.slice(start, j));
+            close = j;
+            break;
+          }
+        } else if (c === "," && depth === 1) {
+          parts.push(pattern.slice(start, j));
+          start = j + 1;
+        }
+      }
       if (close !== -1) {
-        const inner = pattern.slice(i + 1, close);
-        const parts = inner.split(",").map((part) => globSegmentToRegexSource(part));
-        out += `(?:${parts.join("|")})`;
+        const compiled = parts.map((part) => globSegmentToRegexSource(part));
+        out += `(?:${compiled.join("|")})`;
         i = close + 1;
         continue;
       }
