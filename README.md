@@ -58,8 +58,8 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
    starts fresh, and a session compacted `maxCompacts` times is rotated into a fresh session carrying
    a handoff note. With `verifyCommand`, the command runs in the checkout after every turn (up to
    `maxTurns`, default `3`, clamped to `1..10`, with a 15-minute timeout per verification run) and a
-   failing exit is fed back as the next turn's task until it passes, hits `maxTurns`, times out, or
-   the turn itself fails without a resumable session.
+   failing exit is fed back as the next turn's task until it passes, hits `maxTurns`, times out,
+   has no resumable session, or the turn itself fails.
 6. If the active provider falls back to a different model (detected via an early turn-1 fallback
    abort, `fallbackActive` in the session record, or a usage ledger naming a model other than the
    requested one), the dispatch fails closed: `success: false`, `modelFallback: true`, and a
