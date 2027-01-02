@@ -150,7 +150,7 @@ always overrides). The active provider is auto-detected from the resumed session
 
 ## Registering with Antigravity
 
-Add to `.gemini/config/mcp_config.json`:
+Add to `~/.gemini/config/mcp_config.json`:
 
 ```json
 {
