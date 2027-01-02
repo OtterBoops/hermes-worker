@@ -68,7 +68,8 @@ hide the session from Desktop pickers.
 
 ## Watching a run
 
-Every dispatch appends a human-readable tail to `<RUN_STATE_DIR>/<runId>.log` as Hermes emits
+Every dispatch writes a human-readable tail to `<tmpdir>/hermes-worker-runs/<runId>.log`
+(`RUN_STATE_DIR` in `src/run-registry.ts`, not an environment variable) as Hermes emits
 events: `[Hermes:Start]`, `[Hermes:Tool]`, `[Hermes:Exec]`, `[Hermes:Result]`, `[Hermes:Step]`,
 `[Hermes:Output]`, `[Hermes:Subagent:<shortId>]`, `[Hermes:Stderr]` and `[Hermes:Warn]`. A read or search result is dropped because its
 `[Hermes:Tool]` line already names what was read; a terminal call emits one `[Hermes:Exec]` line
