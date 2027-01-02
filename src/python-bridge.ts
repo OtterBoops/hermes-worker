@@ -42,7 +42,7 @@ from tools.memory_tool_store import (
 from utils import atomic_json_write
 
 SUBSYSTEMS = ("memory", "skills")
-ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+ID_PATTERN = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 DESTRUCTIVE = ("patch", "replace", "remove")
 
 
