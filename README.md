@@ -124,9 +124,9 @@ retry of `cancel` can still interrupt the Gateway and revert the checkout).
 
 ## Quota providers & gates
 
-Pre-flight quota warnings and refusals are **opt-in**: dispatches do not probe or refuse unless
+Pre-flight quota gate refusals are **opt-in**: dispatches do not probe or refuse unless
 `enforceQuotaGate: true` or `HERMES_QUOTA_GATE=1|true|yes|on` is set (`ignoreQuotaPace: true`
-always overrides). The active provider is auto-detected from the resumed session's frozen
+always overrides). When blocked, the dispatch throws an error rather than emitting a warning. The active provider is auto-detected from the resumed session's frozen
 `provider`, else `options.provider`, else Hermes `config.yaml` `model.provider`, falling back to
 `opencode-go`.
 
