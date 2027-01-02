@@ -25,8 +25,9 @@ pnpm test          # node --import tsx --test against tests/*.test.ts
 
 ## How a dispatch runs
 
-1. The prompt is scanned for credentials; anything that looks like a token or private key aborts
-   before git is touched.
+1. The prompt is scanned for credentials and any `allowedPaths` patterns are validated upfront;
+   anything that looks like a token/private key or an invalid pattern (absolute path, `..`
+   traversal, or malformed glob) aborts before git is touched.
 2. The Antigravity workspace is resolved to a Hermes project (provisioned with
    `hermes project create` when absent), and the git toplevel pins the repository root.
 3. The working tree is captured as a git tree object through a throwaway index, so the caller's own
@@ -100,11 +101,13 @@ table and one sentinel line:
 1 file(s) changed in /home/user/project in 22.4s. Revert with hermes_worktree_action action=discard runHandle=agy-20261108234625-4u18. [session: sess-1] [tokens: 140]
 ```
 
-The `opencode` and `agy_quota` rows come from probes that spend no model tokens. The opencode row
-reads the Go usage endpoint, falling back to the key statuses in `$HERMES_HOME/auth.json`; the
-`agy_quota` row reads Antigravity's `RetrieveUserQuotaSummary` over loopback Connect-RPC
+The `opencode`, `openrouter` and `agy_quota` rows come from probes that spend no model tokens. When
+the run used `openrouter`, the `openrouter` row queries OpenRouter's `GET /api/v1/key` for key
+budget or free-model daily quota; otherwise the `opencode` row reads the Go usage endpoint, falling
+back to the key statuses in `$HERMES_HOME/auth.json`. The `agy_quota` row reads Antigravity's
+`RetrieveUserQuotaSummary` over loopback Connect-RPC
 (`ANTIGRAVITY_ENDPOINT_URL`/`ANTIGRAVITY_CSRF_TOKEN`, else the daemon's `hub_*.json` descriptor,
-else process discovery). Either row is omitted when the probe finds nothing.
+else process discovery). Any row is omitted when its probe finds nothing.
 
 The sentinel is emitted on every path (success, failure, timeout, and crash) so a caller can tail
 the command instead of guessing a timeout. `<<<HERMES_DISPATCH_FAILED:<runId>>>` replaces the

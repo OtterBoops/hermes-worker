@@ -1,4 +1,7 @@
-// MCP stdio probe: initialize, list tools, call hermes_inspect_memory, then exit.
+// MCP stdio probe: initialize, list tools, call read-only tools (hermes_inspect_memory,
+// hermes_list_sessions, hermes_pending_writes diagnose), verify the hermes_worktree_action
+// guard rejects an unknown runHandle, then exit.
+// Usage: node scripts/mcp-probe.mjs <server-entry> <target-repo>
 import { spawn } from "node:child_process";
 
 const server = spawn(process.execPath, [process.argv[2]], { stdio: ["pipe", "pipe", "pipe"] });

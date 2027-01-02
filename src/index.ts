@@ -175,8 +175,9 @@ server.registerTool(
         .optional()
         .describe(
           "Restrict file modifications to these repo-relative path prefixes or globs (e.g. " +
-            "'src/', 'tests/*.test.ts', 'src/**/*.ts', 'README.md'). Any modification outside " +
-            "these paths triggers a post-run revert and fails the dispatch with violations.",
+            "'src/', 'tests/*.test.ts', 'src/**/*.ts', 'README.md'). Invalid patterns (absolute " +
+            "paths, '..' traversal, malformed globs) are rejected before dispatch; any modification " +
+            "outside allowed paths triggers a post-run revert and fails the dispatch with violations.",
         ),
     },
   },
