@@ -640,3 +640,29 @@ test("glob character classes cannot match path separators", () => {
   );
   assert.deepEqual(positiveRange.violations, ["src/a/c.ts"]);
 });
+
+test("validateAllowedPaths allows files inside directories matched by glob patterns", () => {
+  // Trailing slash matches descendants inside matching directories, not the directory itself or siblings.
+  const trailingSlash = validateAllowedPaths(
+    ["packages/a/index.ts", "packages/b/sub/file.ts", "packages/a", "other/a/index.ts"],
+    { allowedPaths: ["packages/*/"] },
+  );
+  assert.equal(trailingSlash.valid, false);
+  assert.deepEqual(trailingSlash.violations, ["packages/a", "other/a/index.ts"]);
+
+  // Brace directory glob without trailing slash matches files inside the listed directories.
+  const braceDir = validateAllowedPaths(
+    ["packages/a/index.ts", "packages/b/sub/file.ts", "packages/c/index.ts", "packages/ab/index.ts"],
+    { allowedPaths: ["packages/{a,b}"] },
+  );
+  assert.equal(braceDir.valid, false);
+  assert.deepEqual(braceDir.violations, ["packages/c/index.ts", "packages/ab/index.ts"]);
+
+  // Wildcard without trailing slash matches both direct files and files inside matched subdirectories.
+  const starDir = validateAllowedPaths(
+    ["src/index.ts", "src/sub/file.ts", "src/sub/deep/file.ts", "other/index.ts"],
+    { allowedPaths: ["src/*"] },
+  );
+  assert.equal(starDir.valid, false);
+  assert.deepEqual(starDir.violations, ["other/index.ts"]);
+});
