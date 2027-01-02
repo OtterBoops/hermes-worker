@@ -613,11 +613,30 @@ test("a dangling in-repo symlink targeting a blocked secret path is rejected", (
   assert.deepEqual(verdict.violations, [path.join("src", "harmless.txt")]);
 });
 
-
-test("negated glob classes cannot match path separators", () => {
-  const result = validateAllowedPaths(
+test("glob character classes cannot match path separators", () => {
+  const negatedBang = validateAllowedPaths(
     ["src/axc.ts", "src/abc.ts", "src/a/c.ts"],
     { allowedPaths: ["src/a[!b]c.ts"] },
   );
-  assert.deepEqual(result.violations, ["src/abc.ts", "src/a/c.ts"]);
+  assert.deepEqual(negatedBang.violations, ["src/abc.ts", "src/a/c.ts"]);
+
+  const negatedCaret = validateAllowedPaths(
+    ["src/axc.ts", "src/abc.ts", "src/a/c.ts"],
+    { allowedPaths: ["src/a[^b]c.ts"] },
+  );
+  assert.deepEqual(negatedCaret.violations, ["src/abc.ts", "src/a/c.ts"]);
+
+  // Leading hyphen after negation must stay literal rather than becoming a range with `/`.
+  const leadingHyphen = validateAllowedPaths(
+    ["src/a0c.ts", "src/a-c.ts", "src/a.c.ts", "src/a/c.ts"],
+    { allowedPaths: ["src/a[!-.]c.ts"] },
+  );
+  assert.deepEqual(leadingHyphen.violations, ["src/a-c.ts", "src/a.c.ts", "src/a/c.ts"]);
+
+  // Positive ranges spanning ASCII `/` (47) cannot cross directory boundaries.
+  const positiveRange = validateAllowedPaths(
+    ["src/a.c.ts", "src/a0c.ts", "src/a/c.ts"],
+    { allowedPaths: ["src/a[.-0]c.ts"] },
+  );
+  assert.deepEqual(positiveRange.violations, ["src/a/c.ts"]);
 });
