@@ -137,6 +137,7 @@ export const probeOpenCodeQuota = async (
       : process.env.OPENCODE_GO_API_KEY ||
         process.env.OPENCODE_API_KEY ||
         readHermesEnv("OPENCODE_GO_API_KEY") ||
+        readHermesEnv("OPENCODE_API_KEY") ||
         "";
   if (!key) return null;
   const base = (options.openCodeUrl ?? OPENCODE_DEFAULT_URL).replace(/\/+$/, "");
