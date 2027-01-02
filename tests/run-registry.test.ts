@@ -951,6 +951,29 @@ test("acquireRepoReservation stops waiting when its lock file is unreadable inst
   assert.equal(fs.statSync(lockPath).isDirectory(), true, "unreadable lock must be left untouched");
 });
 
+test("acquireRepoReservation rejects instead of returning acquired when lock file is unreadable with no active run", async (t) => {
+  const repo = path.join(os.tmpdir(), uniqueId("repo-unreadable-no-run"));
+  const contenderRunId = uniqueId("res-unreadable-no-run");
+  const lockPath = repoReservationPath(repo);
+  await fsp.mkdir(RUN_STATE_DIR, { recursive: true });
+  t.after(async () => {
+    await fsp.rm(lockPath, { recursive: true, force: true }).catch(() => undefined);
+  });
+
+  // A directory triggers EEXIST on open("wx") and EISDIR on readFile for every user, including root.
+  await fsp.mkdir(lockPath);
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    () => acquireRepoReservation(repo, contenderRunId),
+    /Timed out waiting for repository reservation lock/,
+  );
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.ok(elapsedMs >= 450 && elapsedMs < 3_000, `expected timeout near REPO_RESERVATION_READ_WAIT_MS, got ${elapsedMs}ms`);
+  assert.equal(fs.statSync(lockPath).isDirectory(), true, "unreadable lock must be left untouched");
+});
+
 test("updateRunState rejects without mutating state when lock acquisition times out", async (t) => {
   const runId = uniqueId("update-timeout");
   const lockPath = path.join(RUN_STATE_DIR, `${runId}.lock`);

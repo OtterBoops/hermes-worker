@@ -685,6 +685,7 @@ export const acquireRepoReservation = async (
     );
 
   const deadline = Date.now() + REPO_RESERVATION_READ_WAIT_MS;
+  let owned = false;
   for (;;) {
     try {
       const handle = await fsp.open(lockPath, "wx");
@@ -696,6 +697,7 @@ export const acquireRepoReservation = async (
         throw writeErr;
       }
       await handle.close();
+      owned = true;
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -704,7 +706,9 @@ export const acquireRepoReservation = async (
         if (Date.now() > deadline) {
           const active = findActiveConflict();
           if (active) return { acquired: false, conflict: active };
-          break;
+          throw new Error(
+            `Timed out waiting for repository reservation lock for ${repoRoot} after ${REPO_RESERVATION_READ_WAIT_MS}ms`,
+          );
         }
         await sleep(LOCK_POLL_MS);
         continue;
@@ -745,6 +749,12 @@ export const acquireRepoReservation = async (
       }
       await sleep(LOCK_POLL_MS);
     }
+  }
+
+  if (!owned) {
+    throw new Error(
+      `Timed out waiting for repository reservation lock for ${repoRoot} after ${REPO_RESERVATION_READ_WAIT_MS}ms`,
+    );
   }
 
   // Re-check active runs after taking the lock: a predecessor may have published its running
